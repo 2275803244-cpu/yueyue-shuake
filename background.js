@@ -369,8 +369,31 @@ async function requestAnswers(questions) {
   }
 
   // v3.8.0 权限收窄：manifest 不再预置 <all_urls>，发请求前必须确认已授权该接口域名
-  const origin = new URL(endpoint).origin + "/*";
-  const granted = await chrome.permissions.contains({ origins: [origin] });
+  //
+  // 注意 origin 的取法：某些地址（回环 127.0.0.1、file://、部分非标准端口）下
+  // `new URL(x).origin` 会返回字符串 "null"，拼上 "/*" 就是 "null/*"，
+  // chrome.permissions.contains 会直接抛
+  //   Invalid value for origin pattern null/*: Missing scheme separator
+  // 所以这里改用 protocol + host 自己拼，不依赖 origin。
+  let origin;
+  try {
+    const parsed = new URL(endpoint);
+    origin = `${parsed.protocol}//${parsed.host}/*`;
+  } catch {
+    throw new Error("AI 接口地址不是有效 URL");
+  }
+  if (!/^https?:\/\/[^/]+\/\*$/.test(origin)) {
+    throw new Error(`AI 接口地址无法生成合法的权限模式：${origin}`);
+  }
+  // 回环地址豁免：127.0.0.1 / localhost 指向本机，chrome.permissions 对它们
+  // 的支持不稳定（有的版本直接返回 false），但本机回环不需要额外授权就能 fetch。
+  // 放行可以避免「填了本机网关却被权限检查挡住」。
+  let isLoopback = false;
+  try {
+    const host = new URL(endpoint).hostname;
+    isLoopback = host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1";
+  } catch { /* 上面已校验过 URL，这里不会走到 */ }
+  const granted = isLoopback || await chrome.permissions.contains({ origins: [origin] });
   if (!granted) {
     const error = new Error(`尚未授权访问 ${new URL(endpoint).hostname}：请在设置页点「测试 AI 接口」或「保存设置」授权`);
     error.permissionNeeded = origin;
