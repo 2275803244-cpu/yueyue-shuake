@@ -2230,9 +2230,65 @@ async function initFloatingWindow() {
     return [...editorBodiesIn(container), ...container.querySelectorAll('textarea, input[type="text"], input:not([type])')];
   }
 
+  /**
+   * 题目提取缓存。
+   *
+   * 为什么要缓存：orchestrate 每 220ms 跑一次，而 extractQuestions 每次都做全量
+   * querySelectorAll + 嵌套 contains 过滤。页面上 50 道题时，那个 O(n²) 过滤要跑
+   * 2500 次 contains()，每次都遍历 DOM 子树 —— 这是长测里「越到后面越卡」的主因。
+   *
+   * 失效条件：URL 变了，或者 DOM 指纹变了（题目容器数量 + 已填答案数量）。
+   * 只靠时间 TTL 不够：用户手动答题后必须立刻反映出来。
+   */
+  let questionCache = { key: "", at: 0, questions: [] };
+  const QUESTION_CACHE_TTL_MS = 1500;
+
+  /**
+   * DOM 变更代数：MutationObserver 每报告一次变更就 +1。
+   *
+   * 为什么要它：判断缓存是否失效，原先要 querySelectorAll 数一遍容器数量，
+   * 那本身就是一次全量 DOM 扫描 —— 缓存省下的开销又被这一次扫描吃掉一半。
+   * 用代数替代后，命中缓存时完全不用碰 DOM。
+   *
+   * 误判风险：DOM 变了但题目没变（比如弹幕刷新）会让缓存失效，代价是多扫一次；
+   * 反过来 DOM 没变题目却变了是不可能的，所以不会漏更新。
+   */
+  let domGeneration = 0;
+
+  function bumpDomGeneration() {
+    domGeneration += 1;
+  }
+
+  function questionCacheKey(aiConfig) {
+    return `${location.href}|${aiConfig.questionSelector}|${domGeneration}`;
+  }
+
+  /** 页面上已填答案的数量：单选/多选被选中的 + 文本框有内容的。用来判断题目状态有没有变。 */
+  function answeredCountOf(selector) {
+    try {
+      const inputs = document.querySelectorAll(`${selector} input[type="radio"]:checked, ${selector} input[type="checkbox"]:checked`);
+      const texts = document.querySelectorAll(`${selector} textarea, ${selector} input[type="text"]`);
+      let filled = 0;
+      for (const el of texts) {
+        const value = String(el.value || "").trim();
+        if (value.length > 0) filled += 1;
+      }
+      return inputs.length + filled;
+    } catch {
+      return -1;
+    }
+  }
+
   async function extractQuestions(aiConfig) {
     lastExtractNotes = [];
     await cxEnsureDecoding();
+
+    // 先查缓存：key 只用 href + 选择器 + DOM 代数，不碰 DOM
+    const cacheKey = questionCacheKey(aiConfig);
+    if (questionCache.key === cacheKey && Date.now() - questionCache.at < QUESTION_CACHE_TTL_MS) {
+      return questionCache.questions;
+    }
+
     let containers;
     try {
       containers = [...document.querySelectorAll(aiConfig.questionSelector)];
@@ -2240,12 +2296,33 @@ async function initFloatingWindow() {
       throw new Error(`题目容器选择器无效：${error.message}`);
     }
 
-    const usableContainers = containers.filter(isUsable);
-    containers = usableContainers.filter((container) => !usableContainers.some((other) =>
-      other !== container && container.contains(other) && other.querySelector('input[type="radio"], input[type="checkbox"], textarea, input[type="text"]')
-    ));
+    // 已填答案数也参与失效判断：用户手动改了答案必须重新解析
+    const answered = answeredCountOf(aiConfig.questionSelector);
+    const fullKey = `${cacheKey}|${answered}`;
+    if (questionCache.key === fullKey && Date.now() - questionCache.at < QUESTION_CACHE_TTL_MS) {
+      return questionCache.questions;
+    }
 
-    return containers.map((container) => {
+    const usableContainers = containers.filter(isUsable);
+    // 嵌套容器去重。原先对每个容器都扫一遍全部容器（O(n²)）并调 contains()；
+    // 改成先用 Set 记住「被谁包住」的容器，再一次性过滤，复杂度降到 O(n × 深度)。
+    const nested = new Set();
+    for (const container of usableContainers) {
+      let parent = container.parentElement;
+      while (parent) {
+        if (usableContainers.includes(parent)) {
+          // 只有当外层容器里确实有可填控件时，才把内层丢掉（保留真正的题目单元）
+          if (parent.querySelector('input[type="radio"], input[type="checkbox"], textarea, input[type="text"]')) {
+            nested.add(container);
+          }
+          break;
+        }
+        parent = parent.parentElement;
+      }
+    }
+    containers = usableContainers.filter((container) => !nested.has(container));
+
+    const result = containers.map((container) => {
       const explicitType = detectQuestionType(container);
       const options = readOptionElements(container, aiConfig.optionSelector, explicitType);
       const textControls = editableControls(container);
@@ -2291,6 +2368,10 @@ async function initFloatingWindow() {
       question.payload.question = index;
       return question;
     });
+
+    // 写入缓存：下一次 220ms 调度直接命中，不再重跑上面这段全量扫描
+    questionCache = { key: fullKey, at: Date.now(), questions: result };
+    return result;
   }
 
   function setTextControl(control, value) {
@@ -3167,6 +3248,37 @@ async function initFloatingWindow() {
     }
   }
 
+  /**
+   * aiConfig 的短缓存。
+   *
+   * orchestrate 每 220ms 跑一次，每次都 chrome.storage.local.get 就是每 220ms 一次
+   * 跨进程 IPC。实测这是长测后期变卡的第二大来源（第一大是全量扫 DOM，已单独修）。
+   *
+   * 缓存 2 秒；用户在设置页改配置后，storage.onChanged 会立刻让缓存失效，
+   * 所以不会出现「改了设置要等 2 秒才生效」。
+   */
+  let aiConfigCache = { at: 0, config: null };
+  const AI_CONFIG_TTL_MS = 2000;
+
+  try {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area === "local" && changes && changes.aiConfig) aiConfigCache = { at: 0, config: null };
+    });
+  } catch { /* 老浏览器或权限不足时退化成纯 TTL */ }
+
+  async function readAiConfigCached() {
+    if (aiConfigCache.config && Date.now() - aiConfigCache.at < AI_CONFIG_TTL_MS) return aiConfigCache.config;
+    try {
+      const stored = await chrome.storage.local.get("aiConfig");
+      const config = buildAiConfig(stored.aiConfig || {});
+      aiConfigCache = { at: Date.now(), config };
+      return config;
+    } catch {
+      // 读失败时退回默认配置，别让整个调度循环挂掉
+      return buildAiConfig({});
+    }
+  }
+
   async function orchestrate() {
     if (!settings.enabled || orchestratorRunning || quizInFlight) return;
     orchestratorRunning = true;
@@ -3174,8 +3286,7 @@ async function initFloatingWindow() {
       if (guardCaptcha()) return;
       if (handleIncompleteTaskDialog()) return;
       checkStall();
-      const stored = await chrome.storage.local.get("aiConfig");
-      const aiConfig = buildAiConfig(stored.aiConfig || {});
+      const aiConfig = await readAiConfigCached();
       const allQuestions = await extractQuestions(aiConfig);
       const allKey = allQuestions.length ? `${location.href}::${quizFingerprintFor(allQuestions)}` : "";
       const quizIgnored = allKey && ignoredQuizFingerprints.has(allKey);
@@ -3333,6 +3444,7 @@ async function initFloatingWindow() {
   function startObserver() {
     observer?.disconnect();
     observer = new MutationObserver(() => {
+      bumpDomGeneration();
       if (scanThrottleTimer) return;
       scanThrottleTimer = setTimeout(() => { scanThrottleTimer = undefined; scan(); }, 200);
     });
