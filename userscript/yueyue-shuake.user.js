@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         玥玥刷客
 // @namespace    https://github.com/2275803244-cpu/yueyue-shuake
-// @version      3.9.22
+// @version      3.9.23
 // @description  网课学习助手：可拖动浮窗任务台，自动播放视频、阅读课件、切换下一节；接入 Chat Completions 格式的第三方 AI 接口自动答题（学习通章节测验/视频弹题适配，支持多空填空与富文本编辑器）。
 // @author       yueyue
 // @match        *://*.chaoxing.com/*
@@ -2598,17 +2598,59 @@
     }, 220);
   }
 
-  function scan() {
-    if (!IS_TOP) {
-      const tabOrigin = store.get("yyTabOrigin", "");
-      if (tabOrigin && tabOrigin !== siteOrigin) {
-        siteOrigin = tabOrigin;
-        storageKey = `site:${siteOrigin}`;
-        settings = { ...DEFAULTS, ...(store.get(storageKey, {}) || {}) };
-      }
+  let documentReadersCache = { at: 0, href: "", readers: [] };
+  const DOCUMENT_READERS_TTL_MS = 1500;
+
+  function findDocumentReadersCached() {
+    if (documentReadersCache.href === location.href && Date.now() - documentReadersCache.at < DOCUMENT_READERS_TTL_MS) {
+      return documentReadersCache.readers;
     }
+    const readers = findDocumentReaders();
+    documentReadersCache = { at: Date.now(), href: location.href, readers };
+    return readers;
+  }
+
+  function countQuestionsForStatus() {
+    // 有缓存就用缓存（orchestrate 刚跑过的话这里基本不花时间）
+    if (questionCache.questions && questionCache.key && Date.now() - questionCache.at < QUESTION_CACHE_TTL_MS) {
+      return questionCache.questions.length;
+    }
+    const selectors = (settings.questionSelector || "").split(",").map((s) => s.trim()).filter(Boolean);
+    const seen = new Set();
+    for (const selector of selectors) {
+      try {
+        for (const node of document.querySelectorAll(selector)) {
+          // 只要「有可填控件」的容器才算一道题，避免把标题/说明当题
+          if (!isUsable(node)) continue;
+          if (node.querySelector('input[type="radio"], input[type="checkbox"], textarea, input[type="text"], [contenteditable="true"]')) {
+            seen.add(node);
+          }
+        }
+      } catch { /* 单个选择器失效不影响其它 */ }
+    }
+    // 嵌套去重：只保留最内层（真正的题目单元）
+    let count = 0;
+    for (const node of seen) {
+      let inner = false;
+      for (const other of seen) {
+        if (other !== node && node.contains(other)) { inner = true; break; }
+      }
+      if (!inner) count += 1;
+    }
+    return count;
+  }
+
+  function scan() {
     const videos = [...document.querySelectorAll("video")];
-    const documentCount = findDocumentReaders().length;
+    const documentCount = findDocumentReadersCached().length;
+    // 题目计数：用和 orchestrate 一样的缓存版提取，命中缓存时几乎零开销。
+    // 之前 scan 完全不数题，questionCount 永远不上报，汇总后浮窗显示 0 题。
+    let detectedQuestionCount = 0;
+    if (settings.enabled) {
+      try {
+        detectedQuestionCount = countQuestionsForStatus();
+      } catch { detectedQuestionCount = 0; }
+    }
     if (settings.enabled) {
       videos.forEach((video) => {
         video.muted = settings.muted;
@@ -2617,7 +2659,7 @@
       });
     }
     if (!settings.enabled) {
-      reportQuizHeartbeat(false);
+      reportVideoQuizState(false);
       reportPlaybackState(false, true);
       suspendVideoForQuiz = false;
       intentionalPauseUntil = Date.now() + 2000;
@@ -2629,14 +2671,31 @@
     const countSignature = `${videos.length}:${documentCount}:${settings.enabled}`;
     const chapterTasks = settings.enabled ? readChapterTasks() : null;
     const taskSummary = summarizeChapterTasks(chapterTasks);
-    trackNothingDetected(videos.length + documentCount + Number(runtimeStatus.questionCount || 0) > 0);
+    const hasRunningTask = (runtimeStatus.tasks || []).some((task) => task.state === "running" || task.state === "error");
+    trackNothingDetected(
+      videos.length
+        + documentCount
+        + Number(runtimeStatus.questionCount || 0)
+        + (hasRunningTask ? 1 : 0)
+      > 0
+    );
     if (countSignature !== lastCountSignature || taskSummary !== lastTaskSummary) {
       lastCountSignature = countSignature;
       lastTaskSummary = taskSummary;
       publishStatus({
-        phase: settings.enabled ? (videos.length ? "playing" : "scanning") : "idle",
-        videoCount: videos.length, documentCount, taskSummary,
-        message: settings.enabled ? `检测到 ${videos.length} 个视频、${documentCount} 个课件，正在监听页面任务` : "当前站点已暂停"
+        phase: settings.enabled ? (videos.length ? "playing" : (documentCount ? "reading" : "scanning")) : "idle",
+        videoCount: videos.length,
+        documentCount,
+        // 题目数必须一起上报：background 的 aggregateFrameStatuses 靠各 frame 的
+        // questionCount 累加。之前这里漏了它，导致 work 页明明识别出 5 题，
+        // 汇总后浮窗仍显示 0 题。
+        questionCount: detectedQuestionCount,
+        taskSummary,
+        message: settings.enabled
+          ? (videos.length || documentCount || detectedQuestionCount
+            ? `检测到 ${videos.length} 个视频、${documentCount} 个课件${detectedQuestionCount ? `、${detectedQuestionCount} 道题` : ""}，正在监听页面任务`
+            : "未发现视频/课件，正在确认是否空章节")
+          : "当前站点已暂停"
       });
     }
     scheduleOrchestrator();
@@ -2706,30 +2765,49 @@
   }
   function renderFloatingStatus(status = runtimeStatus) {
     if (!floatingUi) return;
-    const view = IS_TOP ? aggregateStatuses() : status;
-    floatingUi.statusTitle.textContent = floatingPhaseLabel(view.phase);
-    floatingUi.statusMessage.textContent = view.message || "启用后自动检测页面任务";
-    const phase = view.phase || "idle";
+    const phase = status.phase || "idle";
+    floatingUi.statusTitle.textContent = floatingPhaseLabel(status.phase);
+    floatingUi.statusMessage.textContent = status.message || "启用后自动检测页面任务";
+    const ai = status.ai || window.__yyAiHint || {};
+    const model = String(ai.model || "").trim();
+    const endpoint = String(ai.endpoint || "").trim();
+    const local = /127\.0\.0\.1|localhost/.test(endpoint);
+    // 兜底刷新：如果提示为空，可能是初始化时 storage 还没写入（或 onChanged 没触发）。
+    // 限流一次/3 秒，避免每次 render 都打一次 storage。
+    if (!model && Date.now() - lastAiHintRefreshAt > 3000) {
+      lastAiHintRefreshAt = Date.now();
+      refreshAiHint();
+    }
+    floatingUi.aiModel.textContent = model
+      ? (local ? `Magpie · ${model}` : model)
+      : "未配置";
+    floatingUi.aiLine.classList.toggle("ok", Boolean(model && ai.ok !== false));
+    floatingUi.aiLine.classList.toggle("bad", Boolean(model && ai.ok === false));
     floatingUi.phaseChip.className = `phase-chip ${phase}`;
     floatingUi.headLed.className = `led ${phase}`;
-    floatingUi.videoCount.textContent = String(view.videoCount || 0);
-    floatingUi.documentCount.textContent = String(view.documentCount || 0);
-    floatingUi.questionCount.textContent = String(view.questionCount || 0);
-    const done = Number(view.filledCount || 0);
-    const total = Number(view.questionCount || 0);
+    floatingUi.videoCount.textContent = String(status.videoCount || 0);
+    floatingUi.documentCount.textContent = String(status.documentCount || 0);
+    floatingUi.questionCount.textContent = String(status.questionCount || 0);
+    const done = Number(status.filledCount || 0);
+    const total = Number(status.questionCount || 0);
     floatingUi.statusNow.textContent = String(done);
     floatingUi.statusTotal.textContent = String(total);
     const pct = total > 0 ? Math.max(0, Math.min(100, Math.round((done / total) * 100))) : 0;
     floatingUi.progressFill.style.width = `${pct}%`;
-    const activeTask = (view.tasks || []).find((task) => task.state === "running" || task.state === "error");
+    const activeTask = (status.tasks || []).find((task) => task.state === "running" || task.state === "error");
     floatingUi.activeTask.textContent = activeTask ? `${activeTask.label} · ${activeTask.detail || ""}` : "暂无进行中的任务";
-    const course = view.courseProgress;
-    const stats = view.sectionStats;
+    const course = status.courseProgress;
+    const stats = status.sectionStats;
     floatingUi.courseCount.textContent = course && course.total ? `${course.done}/${course.total}` : "—";
     floatingUi.courseName.textContent = course?.chapter ? `当前 ${course.chapter}` : "课程进度";
-    floatingUi.courseStat.textContent = stats ? `本节 视频 ${stats.videos} · 答题 ${stats.questions} · ${formatElapsed(stats.elapsed)}` : "";
-    const todoList = view.taskSummary || "";
-    const todoWarn = view.nothingDetected
+    floatingUi.courseStat.textContent = stats
+      ? `本节 视频 ${stats.videos} · 答题 ${stats.questions} · ${formatElapsed(stats.elapsed)}`
+      : "";
+    const todoList = status.taskSummary || "";
+    const hasActiveWork = Number(status.videoCount || 0) + Number(status.documentCount || 0) + Number(status.questionCount || 0) > 0
+      || (status.tasks || []).some((task) => task.state === "running" || task.state === "error")
+      || /playing|reading|answering/.test(String(status.phase || ""));
+    const todoWarn = status.nothingDetected && !hasActiveWork
       ? "已启用 1 分钟仍没识别到任何任务：本节可能确实没有内容，也可能是没认出来。点「复制诊断」把信息发我。"
       : "";
     floatingUi.todo.classList.toggle("on", Boolean(todoList || todoWarn));

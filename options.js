@@ -69,8 +69,18 @@ function readForm() {
 async function ensureAiOriginPermission(endpoint) {
   // v3.8.0：AI 接口域按需授权。保存/测试是用户手势，可以调 permissions.request
   if (!endpoint) return;
+  // 同 background.js：某些地址（回环 127.0.0.1、部分非标准端口）的
+  // new URL(x).origin 会返回字符串 "null"，拼出 "null/*" 会让
+  // chrome.permissions.* 抛 "Missing scheme separator"。改用 protocol + host 拼。
   let origin;
-  try { origin = new URL(endpoint).origin + "/*"; } catch { return; }
+  try {
+    const parsed = new URL(endpoint);
+    origin = `${parsed.protocol}//${parsed.host}/*`;
+  } catch { return; }
+  if (!/^https?:\/\/[^/]+\/\*$/.test(origin)) return;
+  // 回环地址豁免：本机不需要额外授权就能 fetch
+  const host = new URL(endpoint).hostname;
+  if (host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1") return;
   const granted = await chrome.permissions.contains({ origins: [origin] });
   if (!granted) await chrome.permissions.request({ origins: [origin] });
 }

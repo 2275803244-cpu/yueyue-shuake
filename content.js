@@ -212,6 +212,12 @@
     const model = String(ai.model || "").trim();
     const endpoint = String(ai.endpoint || "").trim();
     const local = /127\.0\.0\.1|localhost/.test(endpoint);
+    // 兜底刷新：如果提示为空，可能是初始化时 storage 还没写入（或 onChanged 没触发）。
+    // 限流一次/3 秒，避免每次 render 都打一次 storage。
+    if (!model && Date.now() - lastAiHintRefreshAt > 3000) {
+      lastAiHintRefreshAt = Date.now();
+      refreshAiHint();
+    }
     floatingUi.aiModel.textContent = model
       ? (local ? `Magpie · ${model}` : model)
       : "未配置";
@@ -293,7 +299,11 @@
   }
 
   
+  /** 上次主动刷新 AI 提示的时间，用于 render 兜底刷新的限流 */
+  let lastAiHintRefreshAt = 0;
+
   async function refreshAiHint() {
+    lastAiHintRefreshAt = Date.now();
     try {
       const stored = await chrome.storage.local.get(['aiConfig']);
       const cfg = stored.aiConfig || {};
@@ -3537,9 +3547,56 @@ async function initFloatingWindow() {
     }, 220);
   }
 
+  /**
+   * 给 scan() 用的轻量题目计数。
+   *
+   * 为什么单独写一个而不用 extractQuestions：那个是 async 且会触发字体解码，
+   * 在 220ms 的 scan 循环里不合适。这里只做一次选择器查询 + 数量统计，
+   * 目的只是让浮窗能显示「检测到 N 道题」，不参与答题逻辑。
+   *
+   * 命中已知缓存时直接返回缓存长度，零开销。
+   */
+  function countQuestionsForStatus() {
+    // 有缓存就用缓存（orchestrate 刚跑过的话这里基本不花时间）
+    if (questionCache.questions && questionCache.key && Date.now() - questionCache.at < QUESTION_CACHE_TTL_MS) {
+      return questionCache.questions.length;
+    }
+    const selectors = (settings.questionSelector || "").split(",").map((s) => s.trim()).filter(Boolean);
+    const seen = new Set();
+    for (const selector of selectors) {
+      try {
+        for (const node of document.querySelectorAll(selector)) {
+          // 只要「有可填控件」的容器才算一道题，避免把标题/说明当题
+          if (!isUsable(node)) continue;
+          if (node.querySelector('input[type="radio"], input[type="checkbox"], textarea, input[type="text"], [contenteditable="true"]')) {
+            seen.add(node);
+          }
+        }
+      } catch { /* 单个选择器失效不影响其它 */ }
+    }
+    // 嵌套去重：只保留最内层（真正的题目单元）
+    let count = 0;
+    for (const node of seen) {
+      let inner = false;
+      for (const other of seen) {
+        if (other !== node && node.contains(other)) { inner = true; break; }
+      }
+      if (!inner) count += 1;
+    }
+    return count;
+  }
+
   function scan() {
     const videos = [...document.querySelectorAll("video")];
     const documentCount = findDocumentReadersCached().length;
+    // 题目计数：用和 orchestrate 一样的缓存版提取，命中缓存时几乎零开销。
+    // 之前 scan 完全不数题，questionCount 永远不上报，汇总后浮窗显示 0 题。
+    let detectedQuestionCount = 0;
+    if (settings.enabled) {
+      try {
+        detectedQuestionCount = countQuestionsForStatus();
+      } catch { detectedQuestionCount = 0; }
+    }
     if (settings.enabled) {
       videos.forEach((video) => {
         video.muted = settings.muted;
@@ -3575,10 +3632,14 @@ async function initFloatingWindow() {
         phase: settings.enabled ? (videos.length ? "playing" : (documentCount ? "reading" : "scanning")) : "idle",
         videoCount: videos.length,
         documentCount,
+        // 题目数必须一起上报：background 的 aggregateFrameStatuses 靠各 frame 的
+        // questionCount 累加。之前这里漏了它，导致 work 页明明识别出 5 题，
+        // 汇总后浮窗仍显示 0 题。
+        questionCount: detectedQuestionCount,
         taskSummary,
         message: settings.enabled
-          ? (videos.length || documentCount
-            ? `检测到 ${videos.length} 个视频、${documentCount} 个课件，正在监听页面任务`
+          ? (videos.length || documentCount || detectedQuestionCount
+            ? `检测到 ${videos.length} 个视频、${documentCount} 个课件${detectedQuestionCount ? `、${detectedQuestionCount} 道题` : ""}，正在监听页面任务`
             : "未发现视频/课件，正在确认是否空章节")
           : "当前站点已暂停"
       });

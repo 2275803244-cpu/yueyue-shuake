@@ -63,6 +63,57 @@ for (const name of ['detectTaskFinished', 'readChapterTasks']) {
   console.log(`  已同步 ${name}`);
 }
 
+// 1b. countQuestionsForStatus / findDocumentReadersCached 都是新增函数，插在 scan 前面
+for (const helper of ['findDocumentReadersCached', 'countQuestionsForStatus']) {
+  const hasIt = new RegExp(`function ${helper}\\s*\\(`).test(user);
+  const body = extractFunction(ext, helper);
+  if (!hasIt) {
+    const anchorMatch = user.match(/\n((?:[ \t]*\/\/[^\n]*\n)*)([ \t]*)function scan\(/);
+    if (!anchorMatch) throw new Error('目标文件里找不到 scan 作为插入锚点');
+    const commentBlock = anchorMatch[1];
+    const insertAt = anchorMatch.index + 1;
+    user = user.slice(0, insertAt) + `${body}\n\n${commentBlock}` + user.slice(insertAt + commentBlock.length);
+    console.log(`  已插入 ${helper}`);
+  } else {
+    user = replaceFunction(user, helper, body);
+    console.log(`  已更新 ${helper}`);
+  }
+}
+
+// findDocumentReadersCached 依赖的缓存变量也要补
+if (!/let documentReadersCache\s*=/.test(user)) {
+  const decl = `  let documentReadersCache = { at: 0, href: "", readers: [] };\n  const DOCUMENT_READERS_TTL_MS = 1500;\n\n`;
+  const idx = user.indexOf('function findDocumentReadersCached');
+  if (idx > 0) {
+    const lineStart = user.lastIndexOf('\n', idx) + 1;
+    user = user.slice(0, lineStart) + decl + user.slice(lineStart);
+    console.log('  已补 documentReadersCache 声明');
+  }
+}
+
+// 1c. scan 函数整体同步（里面新增了 detectedQuestionCount）
+{
+  const body = extractFunction(ext, 'scan');
+  user = replaceFunction(user, 'scan', body);
+  console.log('  已同步 scan');
+}
+
+// 1d. renderFloatingStatus 整体同步（里面新增了 AI 提示兜底刷新）
+{
+  const body = extractFunction(ext, 'renderFloatingStatus');
+  user = replaceFunction(user, 'renderFloatingStatus', body);
+  console.log('  已同步 renderFloatingStatus');
+}
+
+// 1e. refreshAiHint 同步（新增了限流时间戳）。脚本版可能没有这个函数，缺失就跳过。
+if (/\n  async function refreshAiHint\(/.test(user)) {
+  const body = extractFunction(ext, 'refreshAiHint');
+  user = replaceFunction(user, 'refreshAiHint', body);
+  console.log('  已同步 refreshAiHint');
+} else {
+  console.log('  脚本版无 refreshAiHint，跳过');
+}
+
 // 2. 新增 countBlankQuestionsInFrame（目标文件里还没有）
 if (!/function countBlankQuestionsInFrame\s*\(/.test(user)) {
   const body = extractFunction(ext, 'countBlankQuestionsInFrame');
