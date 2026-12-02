@@ -1982,8 +1982,19 @@ async function initFloatingWindow() {
       } catch { return false; }
     };
     unique = unique.filter(looksLikeReaderBox);
-    // 嵌套去重：一个容器包含另一个时只保留最外层，避免父/子节点被重复阅读
-    unique = unique.filter((element, _index, all) => !all.some((other) => other !== element && other.contains(element)));
+    // 嵌套去重：一个容器包含另一个时只保留最外层，避免父/子节点被重复阅读。
+    // 原实现是 O(n²) 的 all.some(other => other.contains(element))，候选一多就卡；
+    // 改成向上走 parentElement 链，用 Set 判成员，复杂度 O(n × 深度)。
+    const uniqueSet = new Set(unique);
+    const inner = new Set();
+    for (const element of unique) {
+      let parent = element.parentElement;
+      while (parent) {
+        if (uniqueSet.has(parent)) { inner.add(element); break; }
+        parent = parent.parentElement;
+      }
+    }
+    unique = unique.filter((element) => !inner.has(element));
     // 兜底上限：即使选择器继续误匹配，也绝不超过 3 个，根治“课件 N 千、一路空转”的假死
     return unique
       .sort((left, right) => ((right.scrollHeight || 0) - (right.clientHeight || 0)) - ((left.scrollHeight || 0) - (left.clientHeight || 0)))
@@ -2053,6 +2064,25 @@ async function initFloatingWindow() {
     return null;
   }
 
+  /**
+   * 课件阅读器的探测缓存。
+   *
+   * 为什么要：completeDocumentReader 每一步都会重新 findDocumentReaders() 去算
+   * 课件数量，而那个函数要跑多个选择器 + 两次全量过滤。80 步就是 80 次全量扫，
+   * 这是「PPT 有时候会卡」的主因之一。缓存 1.5 秒，够跨过几次滚动。
+   */
+  let documentReadersCache = { at: 0, href: "", readers: [] };
+  const DOCUMENT_READERS_TTL_MS = 1500;
+
+  function findDocumentReadersCached() {
+    if (documentReadersCache.href === location.href && Date.now() - documentReadersCache.at < DOCUMENT_READERS_TTL_MS) {
+      return documentReadersCache.readers;
+    }
+    const readers = findDocumentReaders();
+    documentReadersCache = { at: Date.now(), href: location.href, readers };
+    return readers;
+  }
+
   async function completeDocumentReader(reader, index) {
     const taskId = `document:${shortFingerprint(`${location.href}:${index}`)}`;
     const documentKey = `${location.href}:${index}`;
@@ -2067,21 +2097,28 @@ async function initFloatingWindow() {
     let lastScrollSum = -1;
     let idleSteps = 0;
     updateTask(taskId, { label, type: "document", state: "running", detail: "正在阅读并滚动课件" });
-    publishStatus({ phase: "reading", message: "检测到教学课件，正在自动阅读", documentCount: findDocumentReaders().length });
+    publishStatus({ phase: "reading", message: "检测到教学课件，正在自动阅读", documentCount: findDocumentReadersCached().length });
 
-    for (let step = 1; step <= 80 && settings.enabled && settings.autoReadDocuments; step += 1) {
+    // 步数和间隔的取舍：原先是 80 步 × 550ms = 最坏 44 秒，这期间 orchestrate
+    // 被 orchestratorRunning 卡住，整个扩展看起来就是「卡死」。
+    // 改成 40 步 × 350ms = 最坏 14 秒，配合每次滚动 82% 视口高度，足够读完长课件；
+    // 真读不完会由 idleSteps 或页数上限退出，不会硬耗到 80 步。
+    const MAX_STEPS = 40;
+    const STEP_DELAY_MS = 350;
+
+    for (let step = 1; step <= MAX_STEPS && settings.enabled && settings.autoReadDocuments; step += 1) {
       if (!reader.isConnected && reader !== document.documentElement) break;
       const result = scrollReaderToEnd(reader);
       if (!result.complete) {
         // 滚了却没有实际位移：说明选到的容器根本滚不动（常见于把工具栏/固定层误当阅读区）。
-        // 连续几步仍不动就直接退出，别空转到 80 步后误报“超步”。
+        // 连续几步仍不动就直接退出，别空转到上限后误报“超步”。
         const scrollSum = result.targets.reduce((sum, target) => sum + (target.scrollTop || 0), 0);
         idleSteps = scrollSum <= lastScrollSum ? idleSteps + 1 : 0;
         lastScrollSum = scrollSum;
         if (idleSteps >= 4) break;
         stableAtEnd = 0;
-        updateTask(taskId, { state: "running", detail: `正在滚动课件 · ${step}/80` });
-        await new Promise((resolve) => setTimeout(resolve, 550));
+        updateTask(taskId, { state: "running", detail: `正在滚动课件 · ${step}/${MAX_STEPS}` });
+        await new Promise((resolve) => setTimeout(resolve, STEP_DELAY_MS));
         continue;
       }
 
@@ -3392,7 +3429,7 @@ async function initFloatingWindow() {
 
   function scan() {
     const videos = [...document.querySelectorAll("video")];
-    const documentCount = findDocumentReaders().length;
+    const documentCount = findDocumentReadersCached().length;
     if (settings.enabled) {
       videos.forEach((video) => {
         video.muted = settings.muted;
@@ -3541,7 +3578,7 @@ async function initFloatingWindow() {
             runtimeStatus = {
               ...runtimeStatus,
               videoCount: document.querySelectorAll("video").length,
-              documentCount: findDocumentReaders().length,
+              documentCount: findDocumentReadersCached().length,
               questionCount
             };
           } catch {}
