@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         玥玥刷客
 // @namespace    https://github.com/2275803244-cpu/yueyue-shuake
-// @version      3.9.2
+// @version      3.9.22
 // @description  网课学习助手：可拖动浮窗任务台，自动播放视频、阅读课件、切换下一节；接入 Chat Completions 格式的第三方 AI 接口自动答题（学习通章节测验/视频弹题适配，支持多空填空与富文本编辑器）。
 // @author       yueyue
 // @match        *://*.chaoxing.com/*
@@ -1836,6 +1836,11 @@
   function detectTaskFinished(node, name) {
     const finishedSelector = ".ans-job-finished, .jobFinished, .jobFinish, .task-point-finished, [data-task-status='completed'], [data-status='finished'], [class*='finished']";
     const unfinishedSelector = ".ans-job-unfinished, .jobUnfinished, .jobUnfinish, .jobUnfinishCount, .orangeNew, [data-task-status='unfinished'], [data-status='incomplete'], [class*='unfinish']";
+    // qhy 的判法：新版学习通把完成状态写进 innerHTML 文字里，
+    // 未完成的行会带 jobUnfinishCount。类名判断在新版常失效，所以补一层 innerHTML 检查。
+    const html = String(node.innerHTML || "");
+    const text = String(name || "");
+    if (html.includes("jobUnfinishCount")) return false;
     if (node.matches?.(unfinishedSelector) || node.querySelector?.(unfinishedSelector)) {
       if (/已完成/.test(name) && !/未完成/.test(name)) {
         // 同时出现完成与未完成标记（平台把图标和数字放在同一行）时，以文字为准
@@ -1844,39 +1849,83 @@
       return false;
     }
     if (node.matches?.(finishedSelector) || node.querySelector?.(finishedSelector)) return true;
-    if (/未完成|待完成|未学习/.test(name)) return false;
-    if (/已完成|√|✓|100%/.test(name)) return true;
+    // 文字兜底：新版目录行里直接写「已完成」
+    if (/未完成|待完成|未学习/.test(text)) return false;
+    if (/已完成|√|✓|100%/.test(text)) return true;
+    if (html.includes("已完成")) return true;
     return null;
   }
 
   // 当前章节还有哪些任务点没做。只有顶层 frame 能读到左侧目录。
   function readChapterTasks() {
-    if (!IS_TOP) return null;
+    if (window !== window.top) return null;
+    // 活动章节的选择器：新版学习通（mooc2=1）把目录换成 .chapter_item / h3，
+    // 老版是 .posCatalog_select.posCatalog_active。两版都要认。
+    // 参考 qhy 脚本的做法：它也是靠 .chapter_item + h3 + innerHTML 里有没有 chapterId 来定位。
+    const ACTIVE_SELECTORS = [
+      ".posCatalog_select.posCatalog_active",
+      ".posCatalog_active",
+      ".posCatalog_select[class*='active']",
+      ".chapter_item.active",
+      ".chapter_item.current",
+      ".chapter_item[class*='active']",
+      ".chapter .current",
+      "[class*='catalog'] [class*='active']",
+      "[class*='chapter'][class*='active']",
+    ];
     let active = null;
-    try {
-      active = document.querySelector(".posCatalog_select.posCatalog_active") || document.querySelector(".posCatalog_active");
-    } catch {
-      return null;
+    for (const selector of ACTIVE_SELECTORS) {
+      try {
+        const hit = document.querySelector(selector);
+        if (hit && isUsable(hit)) { active = hit; break; }
+      } catch { /* 选择器语法问题就跳过 */ }
     }
     if (!active) return null;
-    const chapter = normalizeText(active.querySelector(".posCatalog_name")?.textContent || active.textContent || "").slice(0, 20);
-    let rows = [...active.querySelectorAll(".posCatalog_select")];
+
+    // 任务点行：新版是 .chapter_item 下的任务行，老版是 .posCatalog_select。
+    // 没有专门类名时，退化成「带 jobid / knowledgeid / 任务图标」的行。
+    const ROW_SELECTORS = [
+      ".posCatalog_select",
+      ".chapter_item",
+      "[class*='catalog_select']",
+      "[class*='catalogPoint']",
+      "[data-task-status]",
+    ];
+    const collectRows = (scope) => {
+      for (const selector of ROW_SELECTORS) {
+        try {
+          const found = [...scope.querySelectorAll(selector)];
+          if (found.length) return found;
+        } catch { /* 跳过无效选择器 */ }
+      }
+      // 最后兜底：任何 innerHTML 里带 jobid 的节点都算任务点
+      try {
+        return [...scope.querySelectorAll("div, li")].filter((node) => /jobid|jobId|data-jobid/.test(node.innerHTML || ""));
+      } catch { return []; }
+    };
+
+    const chapter = normalizeText(
+      active.querySelector(".posCatalog_name, [class*='catalog_name'], [class*='chapter_name'], h3")?.textContent || active.textContent || ""
+    ).slice(0, 20);
+    let rows = collectRows(active);
     if (!rows.length) {
       // 任务点也可能平铺在活动章节旁边（部分课程把子节点渲染成同级）
-      const siblings = active.parentElement ? [...active.parentElement.querySelectorAll(".posCatalog_select")] : [];
+      const siblings = active.parentElement ? collectRows(active.parentElement) : [];
       const index = siblings.indexOf(active);
       if (index >= 0) {
         const owner = siblings[index + 1];
-        if (owner && !owner.classList.contains("posCatalog_active")) {
-          rows = owner.querySelectorAll(".posCatalog_select").length
-            ? [...owner.querySelectorAll(".posCatalog_select")]
+        if (owner && !/active|current/.test(owner.className || "")) {
+          rows = collectRows(owner).length
+            ? collectRows(owner)
             : [...siblings.slice(index + 1).filter((node) => detectTaskKind(node, normalizeText(node.textContent || "")))];
         }
       }
     }
     const items = rows
       .map((node) => {
-        const label = normalizeText(node.querySelector(".posCatalog_name")?.textContent || node.textContent || "").slice(0, 24);
+        const label = normalizeText(
+          node.querySelector(".posCatalog_name, [class*='catalog_name'], [class*='chapter_name']")?.textContent || node.textContent || ""
+        ).slice(0, 24);
         return { label, kind: detectTaskKind(node, label), finished: detectTaskFinished(node, label) };
       })
       .filter((item) => item.label);
@@ -2270,6 +2319,40 @@
     return { ok: false, error: "顶层页面未找到下一节入口", diagnostics: { host: location.hostname, chapterCount: chapterInfo.length, activeIndex } };
   }
 
+  function countBlankQuestionsInFrame() {
+    try {
+      // 学习通作业页的题目标题容器；其它平台用通用类名兜底
+      const containers = [...document.querySelectorAll(".TiMu, .questionLi, [class*='question-item'], .subject_describe")];
+      if (!containers.length) return 0;
+      let blank = 0;
+      for (const container of containers) {
+        if (!isUsable(container)) continue;
+        // 已选中任何单/多选
+        const chosen = container.querySelector('input[type="radio"]:checked, input[type="checkbox"]:checked');
+        if (chosen) continue;
+        // 学习通新版用 span.num_option 上的 class 标记选中态
+        const chosenSpan = container.querySelector('.num_option.cur, .num_option_dx.cur, [class*="num_option"][class*="checked"], [class*="num_option"][class*="cur"]');
+        if (chosenSpan) continue;
+        // 填空题：有内容就算答了（含富文本编辑区）
+        const texts = [...container.querySelectorAll('textarea, input[type="text"]')];
+        let filled = false;
+        for (const el of texts) {
+          if (String(el.value || "").trim().length > 0) { filled = true; break; }
+        }
+        if (filled) continue;
+        const editable = container.querySelector('[contenteditable="true"]');
+        if (editable && String(editable.innerText || "").trim().length > 0) continue;
+        // 判断题/选择题的答案也可能挂在 li 的 aria-checked 上
+        const ariaChosen = container.querySelector('[aria-checked="true"], .before-after.cur, .before-after-checkbox.cur');
+        if (ariaChosen) continue;
+        blank += 1;
+      }
+      return blank;
+    } catch {
+      return 0;
+    }
+  }
+
   // force 只由「跳过本节」按钮传入：跳过本地拦路条件，不跳过平台自己的完成确认
   async function goNext(force = false) {
     if (!settings.enabled || !settings.autoNext || nextInProgress) return;
@@ -2298,6 +2381,24 @@
       clearTimeout(quizDeferredNextTimer);
       quizDeferredNextTimer = setTimeout(() => goNext(), 1500);
       return;
+    }
+    // 死循环防护：本节还留着空白题（作业/测验页），就不能跳下一节。
+    // 否则会出现「判定完成 → 跳转 → 平台弹窗说还有任务点 → 点去完成 → 回到本节 → 再跳」
+    // 的无限往复，用户看到的就是「卡住了」。空白题必须先处理（答题或手动跳过）。
+    if (!force) {
+      const blank = countBlankQuestionsInFrame();
+      if (blank > 0) {
+        updateTask("navigation", {
+          label: "切换下一节",
+          type: "navigation",
+          state: "waiting",
+          detail: `本节还有 ${blank} 道题未作答，先处理题目再跳转`
+        });
+        publishStatus({ phase: "answering", message: `本节还有 ${blank} 道题没答，已暂停跳转` });
+        clearTimeout(quizDeferredNextTimer);
+        quizDeferredNextTimer = setTimeout(() => goNext(), 3000);
+        return;
+      }
     }
     if (handleIncompleteTaskDialog()) return;
     if (hasActiveVideoQuiz()) {
