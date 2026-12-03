@@ -78,11 +78,16 @@ async function ensureAiOriginPermission(endpoint) {
     origin = `${parsed.protocol}//${parsed.host}/*`;
   } catch { return; }
   if (!/^https?:\/\/[^/]+\/\*$/.test(origin)) return;
-  // 回环地址豁免：本机不需要额外授权就能 fetch
-  const host = new URL(endpoint).hostname;
-  if (host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1") return;
+  // 注意：回环地址**也必须**申请权限。
+  // MV3 里 background 的 fetch 同样受 host_permissions 约束，而 manifest 只把
+  // http/https 放在 optional_host_permissions（需要用户手势才能授予）。
+  // 之前这里对回环做了豁免，结果权限从未被授予，background 的 fetch 直接被拦，
+  // 表现就是「测试失败：Failed to fetch」。
   const granted = await chrome.permissions.contains({ origins: [origin] });
-  if (!granted) await chrome.permissions.request({ origins: [origin] });
+  if (!granted) {
+    const ok = await chrome.permissions.request({ origins: [origin] }).catch(() => false);
+    if (!ok) throw new Error(`未授权访问 ${new URL(endpoint).hostname}，请在弹窗里点「允许」`);
+  }
 }
 
 async function save() {

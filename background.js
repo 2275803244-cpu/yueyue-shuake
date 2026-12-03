@@ -385,15 +385,12 @@ async function requestAnswers(questions) {
   if (!/^https?:\/\/[^/]+\/\*$/.test(origin)) {
     throw new Error(`AI 接口地址无法生成合法的权限模式：${origin}`);
   }
-  // 回环地址豁免：127.0.0.1 / localhost 指向本机，chrome.permissions 对它们
-  // 的支持不稳定（有的版本直接返回 false），但本机回环不需要额外授权就能 fetch。
-  // 放行可以避免「填了本机网关却被权限检查挡住」。
-  let isLoopback = false;
-  try {
-    const host = new URL(endpoint).hostname;
-    isLoopback = host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1";
-  } catch { /* 上面已校验过 URL，这里不会走到 */ }
-  const granted = isLoopback || await chrome.permissions.contains({ origins: [origin] });
+  // 注意：回环地址**不能**豁免。
+  // MV3 的 background fetch 同样受 host_permissions 约束，而 manifest 把
+  // http/https 放在 optional_host_permissions（需用户手势授予）。
+  // 一旦这里对 127.0.0.1 放行，权限就永远不会被申请，fetch 直接被拦，
+  // 用户看到的是「Failed to fetch」。所以回环也要老实检查并提示去授权。
+  const granted = await chrome.permissions.contains({ origins: [origin] });
   if (!granted) {
     const error = new Error(`尚未授权访问 ${new URL(endpoint).hostname}：请在设置页点「测试 AI 接口」或「保存设置」授权`);
     error.permissionNeeded = origin;
