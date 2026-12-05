@@ -57,10 +57,20 @@ const ext = readFileSync(extPath, 'utf8');
 let user = readFileSync(userPath, 'utf8');
 
 // 1. 同步 detectTaskFinished 和 readChapterTasks（已有函数，直接替换）
-for (const name of ['detectTaskFinished', 'readChapterTasks']) {
+for (const name of ['detectTaskFinished', 'readChapterTasks', 'completeDocumentReader', 'perBlankValuesFor', 'collectTextPayload', 'pageSignature']) {
   const body = extractFunction(ext, name);
-  user = replaceFunction(user, name, body);
-  console.log(`  已同步 ${name}`);
+  if (new RegExp(`\\n[ \\t]*(?:async )?function ${name}\\(`).test(user)) {
+    user = replaceFunction(user, name, body);
+    console.log(`  已同步 ${name}`);
+  } else {
+    // 目标文件没有就插在 scan 前面
+    const anchorMatch = user.match(/\n((?:[ \t]*\/\/[^\n]*\n)*)([ \t]*)function scan\(/);
+    if (!anchorMatch) throw new Error(`找不到插入锚点来放 ${name}`);
+    const commentBlock = anchorMatch[1];
+    const insertAt = anchorMatch.index + 1;
+    user = user.slice(0, insertAt) + `${body}\n\n${commentBlock}` + user.slice(insertAt + commentBlock.length);
+    console.log(`  已插入 ${name}`);
+  }
 }
 
 // 1b. countQuestionsForStatus / findDocumentReadersCached 都是新增函数，插在 scan 前面

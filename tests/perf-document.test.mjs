@@ -48,13 +48,19 @@ check(
 );
 
 // 步数与间隔
-const maxStepsMatch = source.match(/const MAX_STEPS\s*=\s*(\d+)/);
+// v3.9.25 起拆成两个独立预算：滚动用 MAX_SCROLL_STEPS，翻页用 MAX_PAGE_CLICKS。
+// 分开的原因：分页 PPT 每翻一页只消耗 1 步，共用 40 步上限会让 40 页以上的课件
+// 在第 40 步被判失败。
+const maxStepsMatch = source.match(/const MAX_SCROLL_STEPS\s*=\s*(\d+)/);
 const delayMatch = source.match(/const STEP_DELAY_MS\s*=\s*(\d+)/);
+const maxPageMatch = source.match(/const MAX_PAGE_CLICKS\s*=\s*(\d+)/);
 const maxSteps = maxStepsMatch ? Number(maxStepsMatch[1]) : 0;
 const delay = delayMatch ? Number(delayMatch[1]) : 0;
+const maxPages = maxPageMatch ? Number(maxPageMatch[1]) : 0;
 
-check('步数上限已参数化', maxSteps > 0, `MAX_STEPS=${maxSteps}`);
+check('滚动步数上限已参数化', maxSteps > 0, `MAX_SCROLL_STEPS=${maxSteps}`);
 check('间隔已参数化', delay > 0, `STEP_DELAY_MS=${delay}`);
+check('翻页预算独立且足够大', maxPages >= 100, `MAX_PAGE_CLICKS=${maxPages}`);
 
 const worstCaseMs = maxSteps * delay;
 console.log(`\n最坏阻塞时间：${maxSteps} 步 × ${delay}ms = ${(worstCaseMs / 1000).toFixed(1)} 秒`);

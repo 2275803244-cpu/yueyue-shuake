@@ -2203,6 +2203,29 @@ async function initFloatingWindow() {
     return readers;
   }
 
+  /**
+   * 课件当前页的「指纹」，用来判断翻页有没有真的生效。
+   *
+   * 取三样东西拼起来：页码文本、可滚动区的 scrollTop 总和、阅读区首屏文字前 80 字。
+   * 任一变化都说明换页了。取前 80 字而不是全文，是为了避免长文档每次算哈希太慢。
+   */
+  function pageSignature(reader) {
+    try {
+      const root = readerRoot(reader) || document.body;
+      // 页码：优先找常见页码元素
+      const pageLabel = root.querySelector?.(
+        "[class*='page-num'], [class*='pageNum'], .page-indicator, .pagination .active, [class*='current-page']"
+      )?.textContent || "";
+      // 滚动位置
+      const scrollTop = (scrollTargets(reader) || []).reduce((sum, el) => sum + (el.scrollTop || 0), 0);
+      // 首屏文字
+      const headText = String(root.innerText || root.textContent || "").replace(/\s+/g, "").slice(0, 80);
+      return `${normalizeText(pageLabel)}|${scrollTop}|${headText}`;
+    } catch {
+      return "";
+    }
+  }
+
   async function completeDocumentReader(reader, index) {
     const taskId = `document:${shortFingerprint(`${location.href}:${index}`)}`;
     const documentKey = `${location.href}:${index}`;
@@ -2216,20 +2239,31 @@ async function initFloatingWindow() {
     let stableAtEnd = 0;
     let lastScrollSum = -1;
     let idleSteps = 0;
+    // 连续「点了翻页但页面没变」的次数。分页 PPT 最后一页按钮常不置灰，
+    // 靠这个计数判定到末尾，避免空转到步数上限。
+    let stalledPageClicks = 0;
     updateTask(taskId, { label, type: "document", state: "running", detail: "正在阅读并滚动课件" });
     publishStatus({ phase: "reading", message: "检测到教学课件，正在自动阅读", documentCount: findDocumentReadersCached().length });
 
     // 步数和间隔的取舍：原先是 80 步 × 550ms = 最坏 44 秒，这期间 orchestrate
     // 被 orchestratorRunning 卡住，整个扩展看起来就是「卡死」。
-    // 改成 40 步 × 350ms = 最坏 14 秒，配合每次滚动 82% 视口高度，足够读完长课件；
-    // 真读不完会由 idleSteps 或页数上限退出，不会硬耗到 80 步。
-    const MAX_STEPS = 40;
+    // 改成 40 步 × 350ms = 最坏 14 秒，配合每次滚动 82% 视口高度，足够读完长课件。
+    //
+    // 但翻页必须单独计数：分页 PPT 每翻一页只消耗 1 步，40 页的课件会在第 40 步
+    // 被判失败（用户看到的是「翻页那个 PPT 做不完」）。所以滚动用 scrollSteps，
+    // 翻页用 pageClicks，两者各有预算，互不挤占。
+    const MAX_SCROLL_STEPS = 40;
+    const MAX_PAGE_CLICKS = 200;
     const STEP_DELAY_MS = 350;
+    let scrollSteps = 0;
 
-    for (let step = 1; step <= MAX_STEPS && settings.enabled && settings.autoReadDocuments; step += 1) {
+    while (settings.enabled && settings.autoReadDocuments) {
+      if (scrollSteps >= MAX_SCROLL_STEPS && pageClicks >= MAX_PAGE_CLICKS) break;
       if (!reader.isConnected && reader !== document.documentElement) break;
       const result = scrollReaderToEnd(reader);
       if (!result.complete) {
+        scrollSteps += 1;
+        if (scrollSteps > MAX_SCROLL_STEPS) break;
         // 滚了却没有实际位移：说明选到的容器根本滚不动（常见于把工具栏/固定层误当阅读区）。
         // 连续几步仍不动就直接退出，别空转到上限后误报“超步”。
         const scrollSum = result.targets.reduce((sum, target) => sum + (target.scrollTop || 0), 0);
@@ -2237,7 +2271,7 @@ async function initFloatingWindow() {
         lastScrollSum = scrollSum;
         if (idleSteps >= 4) break;
         stableAtEnd = 0;
-        updateTask(taskId, { state: "running", detail: `正在滚动课件 · ${step}/${MAX_STEPS}` });
+        updateTask(taskId, { state: "running", detail: `正在滚动课件 · 第 ${scrollSteps}/${MAX_SCROLL_STEPS} 屏${pageClicks ? ` · 已翻 ${pageClicks} 页` : ""}` });
         await new Promise((resolve) => setTimeout(resolve, STEP_DELAY_MS));
         continue;
       }
@@ -2248,10 +2282,40 @@ async function initFloatingWindow() {
       lastScrollSum = -1;
       const nextPage = findDocumentNextPageButton(reader);
       if (nextPage) {
+        // 翻页前先判断按钮还能不能点：分页 PPT 的最后一页按钮通常仍在 DOM 里
+        // （只是 disabled 或点了无效）。原实现只要找到按钮就点，会在最后一页
+        // 反复空转直到步数上限，用户看到的就是「翻页那个 PPT 会卡住」。
+        const deadButton = nextPage.disabled === true
+          || nextPage.getAttribute?.("aria-disabled") === "true"
+          || /(^|\s)(disabled|is-disabled)(\s|$)/i.test(nextPage.className || "");
+        if (deadButton) {
+          completedDocumentReaders.add(documentKey);
+          updateTask(taskId, { state: "done", detail: `课件已到最后一页${pageClicks ? ` · 翻页 ${pageClicks} 次` : ""}` });
+          publishStatus({ phase: "done", message: "教学课件已阅读完成，准备处理下一项任务" });
+          return true;
+        }
+
+        // 点前记特征，点后对比是否真换页
+        const beforeSignature = pageSignature(reader);
         pageClicks += 1;
         updateTask(taskId, { state: "running", detail: `已读到当前页末尾，正在翻到第 ${pageClicks + 1} 页` });
         nextPage.click();
         await new Promise((resolve) => setTimeout(resolve, 800));
+
+        // 点了没变化：可能被遮罩挡住，或已是最后一页但按钮没禁用。
+        // 连续 3 次无变化就当到末尾收工，别耗到步数上限才报错。
+        if (pageSignature(reader) === beforeSignature) {
+          stalledPageClicks += 1;
+          if (stalledPageClicks >= 3) {
+            completedDocumentReaders.add(documentKey);
+            updateTask(taskId, { state: "done", detail: `翻页无变化，判定已到最后一页${pageClicks ? ` · 翻页 ${pageClicks} 次` : ""}` });
+            publishStatus({ phase: "done", message: "课件已到最后一页，准备处理下一项任务" });
+            return true;
+          }
+        } else {
+          stalledPageClicks = 0;
+          stableAtEnd = 0;
+        }
         continue;
       }
 
@@ -2652,23 +2716,46 @@ async function initFloatingWindow() {
   }
 
   function perBlankValuesFor(question, answer) {
+    const count = question.textControls.length;
     let perBlank = Array.isArray(answer.textAnswers) ? answer.textAnswers.map((value) => String(value ?? "").trim()) : [];
     const single = typeof answer.textAnswer === "string" ? answer.textAnswer.trim() : "";
-    if (perBlank.length !== question.textControls.length && question.textControls.length > 1 && single) {
+
+    // 空数与答案数不符时的补救顺序：
+    //   1) 用分隔符把整句答案切成 count 份
+    //   2) 还是不够就「能填几个填几个」，剩下的留空（以前是整题放弃，一个都不填）
+    // 放弃整题是最差的结果：用户看到的是「填空题做不了」。
+    if (perBlank.length !== count && count > 1 && single) {
       const parts = single
-        .split(/[/／；;，,、]|和|与/)
+        .split(/[/／；;，,、]|和|与|\s{2,}/)
         .map((part) => part.replace(/^第\s*\d+\s*空[:：]?\s*/, "").trim())
         .filter(Boolean);
-      if (parts.length === question.textControls.length) perBlank = parts;
+      if (parts.length === count) perBlank = parts;
+      else if (parts.length > 1) perBlank = parts;
     }
-    // 题面有多个空但平台只提供一个答题框（如简答题）时，合并 AI 的多份答案填入，避免整题被空数不符跳过
-    if (perBlank.length > question.textControls.length && question.textControls.length >= 1) {
-      const merged = perBlank.slice(0, question.textControls.length - 1);
-      merged.push(perBlank.slice(question.textControls.length - 1).join("和"));
+
+    // 答案比空多：多余的合并进最后一个空
+    if (perBlank.length > count && count >= 1) {
+      const merged = perBlank.slice(0, count - 1);
+      merged.push(perBlank.slice(count - 1).join("和"));
       perBlank = merged;
     }
-    const fallback = single && question.textControls.length === 1 ? [single] : [];
-    return perBlank.length === question.textControls.length && perBlank.some(Boolean) ? perBlank : fallback;
+
+    // 答案比空少：补齐空字符串，让长度对齐，能填的先填上
+    if (perBlank.length > 0 && perBlank.length < count) {
+      while (perBlank.length < count) perBlank.push("");
+    }
+
+    // 只有一个空且拿到整句答案：直接用
+    if (count === 1 && !perBlank.length && single) return [single];
+
+    // 长度对齐且有内容就用；否则把整句塞进第一个空（总比什么都不填强）
+    if (perBlank.length === count && perBlank.some(Boolean)) return perBlank;
+    if (single) {
+      const padded = [single];
+      while (padded.length < count) padded.push("");
+      return padded;
+    }
+    return [];
   }
 
   // 文本题在孤立世界里的写入会被 UEditor/页面按内部模型回滚——把空值交给页面主世界重写
@@ -2678,9 +2765,17 @@ async function initFloatingWindow() {
       const question = questions[Number(answer?.question)];
       if (!question || question.type !== "text" || !question.textControls.length) continue;
       const values = perBlankValuesFor(question, answer);
-      if (values.length !== question.textControls.length || !values.some(Boolean)) continue;
-      const qid = question.container?.closest?.(".singleQuesId")?.getAttribute("data") || "";
-      if (!qid) continue;
+      if (!values.length || !values.some(Boolean)) continue;
+      // qid 以前是硬性要求，拿不到就整题跳过 —— 但学习通新版有些填空容器
+      // 没有 .singleQuesId，导致「填空题做不了」。改成：
+      // 拿不到 qid 时用容器在页面中的序号兜底，主世界按序号定位。
+      let qid = question.container?.closest?.(".singleQuesId")?.getAttribute("data")
+        || question.container?.getAttribute?.("data")
+        || question.container?.id?.match(/\d+/)?.[0]
+        || "";
+      if (!qid) {
+        qid = `idx-${Number(answer?.question)}`;
+      }
       payload.push({ qid, blanks: values });
     }
     return payload;

@@ -558,7 +558,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const results = [];
       for (const item of payload) {
         const qid = String(item.qid || "");
-        const host = qid ? document.querySelector(`.singleQuesId[data="${qid}"]`) : null;
+        // qid 定位失败时按序号兜底：内容侧拿不到 .singleQuesId 时会传 "idx-N"，
+        // 这里按页面上填空题容器的出现顺序取第 N 个，避免整题被跳过。
+        let host = null;
+        if (qid && !qid.startsWith("idx-")) {
+          host = document.querySelector(`.singleQuesId[data="${qid}"]`);
+        }
+        if (!host && qid.startsWith("idx-")) {
+          const index = Number(qid.slice(4));
+          const containers = [...document.querySelectorAll(".TiMu, .questionLi, .singleQuesId")];
+          host = containers[index]?.closest?.(".singleQuesId") || containers[index] || null;
+        }
         if (!host) { results.push({ qid, ok: false, reason: "找不到题目节点" }); continue; }
         const blanks = [...host.querySelectorAll(".blankItemDiv, ul.Zy_ulTk > li")]
           .filter((node) => node.querySelector("textarea") || node.querySelector("iframe"));
