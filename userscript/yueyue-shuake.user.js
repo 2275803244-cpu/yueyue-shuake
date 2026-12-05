@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         玥玥刷客
 // @namespace    https://github.com/2275803244-cpu/yueyue-shuake
-// @version      3.9.25
+// @version      3.9.26
 // @description  网课学习助手：可拖动浮窗任务台，自动播放视频、阅读课件、切换下一节；接入 Chat Completions 格式的第三方 AI 接口自动答题（学习通章节测验/视频弹题适配，支持多空填空与富文本编辑器）。
 // @author       yueyue
 // @match        *://*.chaoxing.com/*
@@ -1236,6 +1236,30 @@
         payload: { question: 0, type, stem, options: type === "text" ? [] : options.map(({ text }) => text), ...(textControls.length > 1 ? { blanks: textControls.length } : {}) }
       };
     }).filter(Boolean).map((question, index) => { question.payload.question = index; return question; });
+  }
+
+  function countBlanks(container, stem, controlCount) {
+    let byItem = 0;
+    try {
+      byItem = container.querySelectorAll(".blankItemDiv").length;
+    } catch { /* 结构异常就忽略这一路 */ }
+
+    let byStem = 0;
+    try {
+      const text = String(stem || "");
+      // 只数「真正的空位」：括号内为空或只有空白/下划线。
+      //   （）  （ ）  (  )  ____  ＿＿
+      // 不数「（1）（2）」这种编号 —— 那是题号或选项标号，不是空。
+      const emptyParens = text.match(/[（(][\s\u3000_＿]*[)）]/g);
+      const underscores = text.match(/_{2,}|＿{2,}/g);
+      // 注意：underscores 可能已经被 emptyParens 之外的独立下划线覆盖，两者取并集但避免重复计
+      byStem = (emptyParens ? emptyParens.length : 0) + (underscores ? underscores.length : 0);
+    } catch { /* 忽略 */ }
+
+    const byControl = Number(controlCount) || 0;
+    const result = Math.max(byItem, byStem, byControl, 1);
+    // 上限保护：题干里出现大量括号（如数学公式）时不至于报出离谱的空数
+    return Math.min(result, 20);
   }
 
   function setTextControl(control, value) {

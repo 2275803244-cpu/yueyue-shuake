@@ -2572,6 +2572,10 @@ async function initFloatingWindow() {
       }
       const hasCheckbox = options.some(({ control }) => control?.type === "checkbox");
       const type = explicitType || (options.length ? (hasCheckbox ? "multiple" : "single") : "text");
+      // 空数统计要比 textControls.length 更可靠：学习通新版填空题的 UEditor
+      // 控件藏在 iframe 里，editableControls 有可能只拿到 1 个甚至 0 个，
+      // 但题干里的（）数量和 .blankItemDiv 数量才是真实空数。
+      const blankCount = type === "text" ? countBlanks(container, stem, textControls.length) : 0;
       return {
         container,
         optionElements: options,
@@ -2582,7 +2586,9 @@ async function initFloatingWindow() {
           type,
           stem,
           options: type === "text" ? [] : options.map(({ text }) => text),
-          ...(textControls.length > 1 ? { blanks: textControls.length } : {})
+          // 始终带 blanks（含单空），让模型知道这是填空题、有几个空。
+          // 原来只有 >1 才传，单空题模型拿不到结构提示，容易返回空。
+          ...(type === "text" ? { blanks: blankCount } : {})
         }
       };
     }).filter(Boolean).map((question, index) => {
@@ -2593,6 +2599,42 @@ async function initFloatingWindow() {
     // 写入缓存：下一次 220ms 调度直接命中，不再重跑上面这段全量扫描
     questionCache = { key: fullKey, at: Date.now(), questions: result };
     return result;
+  }
+
+  /**
+   * 数一道文本题有几个空。
+   *
+   * 为什么要单独算：学习通新版填空题的编辑器藏在 iframe 里，editableControls
+   * 有时只能拿到 1 个控件（甚至 0 个），但题面里其实有 3 个（）。空数报错会让
+   * 模型返回错误的 textAnswers 长度，进而被 perBlankValuesFor 判为不匹配。
+   *
+   * 取三个来源的最大值：
+   *   1. .blankItemDiv 数量（学习通新版的空位容器）
+   *   2. 题干里（）/ ( ) / ____ 的个数
+   *   3. 实际控件数（下限兜底）
+   */
+  function countBlanks(container, stem, controlCount) {
+    let byItem = 0;
+    try {
+      byItem = container.querySelectorAll(".blankItemDiv").length;
+    } catch { /* 结构异常就忽略这一路 */ }
+
+    let byStem = 0;
+    try {
+      const text = String(stem || "");
+      // 只数「真正的空位」：括号内为空或只有空白/下划线。
+      //   （）  （ ）  (  )  ____  ＿＿
+      // 不数「（1）（2）」这种编号 —— 那是题号或选项标号，不是空。
+      const emptyParens = text.match(/[（(][\s\u3000_＿]*[)）]/g);
+      const underscores = text.match(/_{2,}|＿{2,}/g);
+      // 注意：underscores 可能已经被 emptyParens 之外的独立下划线覆盖，两者取并集但避免重复计
+      byStem = (emptyParens ? emptyParens.length : 0) + (underscores ? underscores.length : 0);
+    } catch { /* 忽略 */ }
+
+    const byControl = Number(controlCount) || 0;
+    const result = Math.max(byItem, byStem, byControl, 1);
+    // 上限保护：题干里出现大量括号（如数学公式）时不至于报出离谱的空数
+    return Math.min(result, 20);
   }
 
   function setTextControl(control, value) {

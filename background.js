@@ -312,7 +312,9 @@ async function chatCompletion(config, endpoint, headers, messages) {
         const parsed = await chatCompletion(config, endpoint, headers, [
           { role: "system", content: retrySystem },
           {
-            role: "user", content: `请回答这道题：\n${JSON.stringify({ ...question, question: index })}\n\n这道题是文本题（填空/简答），最终答案文本必须写入 textAnswer 字段且非空，禁止留空。答案措辞必须贴合题干空缺处的语法搭配，并优先采用题干或题目上下文中出现过的规范术语（例如空缺前是“实现……功能的核心执行机构”时，应填该机构的规范全称，而不是它的某个部件名）。`
+            role: "user", content: `请回答这道题：\n${JSON.stringify({ ...question, question: index })}\n\n这道题是文本题（填空/简答）。${Number(question.blanks) > 1
+              ? `题干有 ${question.blanks} 个空，必须在 textAnswers 数组里给出 ${question.blanks} 个元素，按空位顺序一一对应；即使某个空不确定也要给出最可能的答案，禁止留空字符串、禁止把多个空的答案合并成一条。`
+              : "只有一个空，把答案写入 textAnswer 字段，禁止留空。"}\n\n答案措辞必须贴合题干空缺处的语法搭配，并优先采用题干或题目上下文中出现过的规范术语（例如空缺前是"实现……功能的核心执行机构"时，应填该机构的规范全称，而不是它的某个部件名）。`
           }
         ]);
         console.info(`[玥玥刷客] 空题补问 Q${index} 原始返回：`, JSON.stringify(parsed).slice(0, 400));
