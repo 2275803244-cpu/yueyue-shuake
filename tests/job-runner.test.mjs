@@ -16,6 +16,9 @@ function extractFunction(name) {
 function makeHarness(videos, overrides = {}) {
   let now = 1750000000000;
   const playCalls = [];
+  const sandboxRef = {};
+  // 时间推进钩子：冷却机制需要测试能跨过 nextAt
+  const advanceTo = (t) => { now = Math.max(now, t); };
   const sandbox = {
     console, JSON, Math, Object, Array, Number, String, Boolean, Set, Map, WeakSet, WeakMap, Promise, RegExp, Error,
     Date: { now: () => now },
@@ -30,9 +33,25 @@ function makeHarness(videos, overrides = {}) {
     markDocumentFailed: () => ({ count: 1, delay: 10000 }),
     isDocumentGivenUp: () => false,
     canRetryDocument: () => true,
-    // 视频失败计数（v3.9.29）
+    // 视频失败计数（v3.9.32：改成带冷却的重试表）
     videoFailures: new WeakMap(),
     MAX_VIDEO_FAILURES: 3,
+    VIDEO_RETRY_DELAYS: [15000, 45000],
+    markVideoFailed: (el) => {
+      const store = sandboxRef.videoFailures;
+      const prev = store.get(el) || { count: 0 };
+      const count = prev.count + 1;
+      const delay = [15000, 45000][Math.min(count - 1, 1)];
+      store.set(el, { count, nextAt: now + delay });
+      return { count, delay };
+    },
+    videoFailureCount: (el) => (sandboxRef.videoFailures.get(el) || { count: 0 }).count,
+    canRetryVideo: (el) => {
+      const rec = sandboxRef.videoFailures.get(el);
+      if (!rec) return true;
+      if (rec.count >= 3) return false;
+      return now >= rec.nextAt;
+    },
     // 课件时间片占位截止时间（v3.9.29）
     documentSliceActiveUntil: 0,
     completedDocumentReaders: new Set(),
@@ -61,6 +80,8 @@ function makeHarness(videos, overrides = {}) {
     ...overrides
   };
   sandbox.globalThis = sandbox;
+  sandbox.__advanceTo = advanceTo;
+  Object.assign(sandboxRef, sandbox);
   vm.createContext(sandbox);
   const names = [
     "pendingVideos", "quizFingerprintFor", "discoverNextJob", "finishActiveJob",
@@ -124,8 +145,12 @@ test("视频超时后先重试，达上限才隔离", async () => {
   assert.equal(stalled.paused, true, "失败后暂停该视频");
   assert.equal(sandbox.readyForNavigation, false, "未达上限时不允许翻页，避免漏掉任务点");
 
-  // 连续失败到上限
+  // 连续失败到上限。v3.9.32 加了冷却：失败后视频在冷却期内不进队列，
+  // 必须先推进时间越过 nextAt 才能再次选中它——这正是我们想要的退避行为。
   for (let i = 0; i < 2; i += 1) {
+    // 把时间推过冷却窗口（第 1 次 15s、第 2 次 45s）
+    const rec = sandbox.videoFailures.get(stalled);
+    if (rec) sandbox.__advanceTo?.(rec.nextAt + 1);
     sandbox.activeJob = api.discoverNextJob({ questions: [], readers: [] });
     if (!sandbox.activeJob) break;
     sandbox.activeJob.lastProgressAt -= 180001;

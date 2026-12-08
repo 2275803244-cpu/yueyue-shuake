@@ -59,10 +59,31 @@
   let readyForNavigation = false;
   let forceNextAfterFailure = false;
   const ignoredVideos = new WeakSet();
-  // 视频失败计数：与课件同理，失败不该永久拉黑。
-  // 卡住往往是网络抖动或加载慢，前几次重试，超过上限才真放弃。
-  const videoFailures = new WeakMap();
+  // 视频失败记录：与课件统一的「带冷却的重试表」。
+  // 原来只有计数没有退避，失败后下一轮立刻重试，网络真有问题时会在几秒内
+  // 把 3 次机会耗光然后永久跳过。加上递增冷却（15s/45s）后，抖动有恢复窗口。
+  const videoFailures = new WeakMap(); // element -> { count, nextAt }
   const MAX_VIDEO_FAILURES = 3;
+  const VIDEO_RETRY_DELAYS = [15000, 45000];
+
+  function markVideoFailed(element) {
+    const prev = videoFailures.get(element) || { count: 0, nextAt: 0 };
+    const count = prev.count + 1;
+    const delay = VIDEO_RETRY_DELAYS[Math.min(count - 1, VIDEO_RETRY_DELAYS.length - 1)];
+    videoFailures.set(element, { count, nextAt: Date.now() + delay });
+    return { count, delay };
+  }
+
+  function videoFailureCount(element) {
+    return (videoFailures.get(element) || { count: 0 }).count;
+  }
+
+  function canRetryVideo(element) {
+    const rec = videoFailures.get(element);
+    if (!rec) return true;
+    if (rec.count >= MAX_VIDEO_FAILURES) return false;
+    return Date.now() >= rec.nextAt;
+  }
   // 课件失败记录改成「带冷却的可重试表」，而不是永久黑名单。
   //
   // 原实现：failedDocumentReaders 是 Set，一旦某个课件失败就永远不再处理。
@@ -668,6 +689,9 @@ async function initFloatingWindow() {
     if (globalThis.__YUEYUE_COMPLETED__) return [];
     return [...document.querySelectorAll("video")].filter((video) => {
       if (video.ended || ignoredVideos.has(video)) return false;
+      // 冷却期内的视频不进队列：失败后要给它恢复时间，否则下一轮立刻重试，
+      // 几秒内就把 3 次机会耗光（网络抖动场景下必然发生）。
+      if (!canRetryVideo(video)) return false;
       // Hidden / zero-size host iframes (catalog leftovers) must not block navigation.
       try {
         const host = window.frameElement;
@@ -1003,8 +1027,78 @@ async function initFloatingWindow() {
   }
 
   // 当前章节还有哪些任务点没做。只有顶层 frame 能读到左侧目录。
+  /**
+   * 把平台 attachments（mArg 解析结果）转成任务点清单。
+   *
+   * 为什么要这条路：DOM 扫目录只能看到「平台渲染出来的东西」，新版学习通
+   * 常常把完成状态写在脚本数据里而不是 class 上，扫不到就是「任务点清单读不到」。
+   * mArg 里的 attachments 是平台自己的数据源，job / isPassed / studyTotal / duration
+   * 都是权威事实，比猜 DOM 可靠。
+   *
+   * 参考大学搜题酱：它的 CX_TASK_CATALOG 也是基于 attachments 的 module 字段
+   * 判断任务类型的，不扫 DOM。
+   */
+  function chapterTasksFromPlatform(platformTasks) {
+    try {
+      if (!Array.isArray(platformTasks) || !platformTasks.length) return null;
+      const valid = platformTasks.filter((task) => task && (task.jobid || task.mid));
+      if (!valid.length) return null;
+
+      const moduleKind = (module) => {
+        const m = String(module || "").toLowerCase();
+        if (/video|audio|flash/.test(m)) return "视频";
+        if (/doc|pdf|downloadfile|ppt/.test(m)) return "课件";
+        if (/work|exam|homework/.test(m)) return "作业";
+        if (/read|book/.test(m)) return "阅读";
+        if (/live/.test(m)) return "直播";
+        if (/bbs|topic/.test(m)) return "讨论";
+        return "任务";
+      };
+
+      const items = valid.map((task) => {
+        // 完成判定与 platformCompletion 保持一致：
+        // job 为真且 isPassed 为真才算完成；视频类额外允许「进度已满」。
+        let finished;
+        if (!task.job) {
+          finished = true;  // 不是任务点（纯附件），不参与完成度
+        } else if (task.isPassed) {
+          finished = true;
+        } else {
+          const duration = Number(task.duration || 0);
+          const studied = Number(task.studyTotal || 0);
+          const media = /video|audio|flash/i.test(String(task.module || ""));
+          finished = media && duration > 0 && studied >= duration - 3 ? true : false;
+        }
+        return {
+          label: normalizeText(String(task.name || task.module || task.jobid || "")).slice(0, 24),
+          kind: moduleKind(task.module),
+          finished
+        };
+      }).filter((item) => item.label);
+
+      if (!items.length) return null;
+      return {
+        chapter: "",
+        total: items.length,
+        done: items.filter((item) => item.finished === true).length,
+        unknown: 0,
+        pending: items.filter((item) => item.finished === false).map((item) => `${item.kind}·${item.label}`),
+        allFinished: items.every((item) => item.finished === true),
+        source: "platform"
+      };
+    } catch {
+      return null;
+    }
+  }
+
   function readChapterTasks() {
     if (window !== window.top) return null;
+    // 平台数据优先：mArg 的 attachments 是学习通自己的任务点事实，
+    // 比扫 DOM 可靠（新版常把状态写在脚本里而不是 class 上）。
+    // 缓存由 fetchPlatformTasks 在 orchestrate 里预取，这里同步读。
+    const fromPlatform = chapterTasksFromPlatform(platformTaskCache.tasks);
+    if (fromPlatform) return fromPlatform;
+
     // 活动章节的选择器：新版学习通（mooc2=1）把目录换成 .chapter_item / h3，
     // 老版是 .posCatalog_select.posCatalog_active。两版都要认。
     // 参考 qhy 脚本的做法：它也是靠 .chapter_item + h3 + innerHTML 里有没有 chapterId 来定位。
@@ -3722,15 +3816,13 @@ async function initFloatingWindow() {
     if (job.kind === "video") {
       // 视频失败不再永久拉黑。原来 ignoredVideos.add 之后这个视频永远不播，
       // 而视频卡住很多时候只是网络抖动或加载慢，跳过等于永久丢一个任务点。
-      // 改成：记失败次数，前几次允许重试，超过上限才真正忽略。
-      const prev = videoFailures.get(job.element) || 0;
-      const count = prev + 1;
-      videoFailures.set(job.element, count);
+      // 改成：记失败次数 + 递增冷却，超过上限才真正忽略。
+      const { count, delay } = markVideoFailed(job.element);
       if (count >= MAX_VIDEO_FAILURES) {
         ignoredVideos.add(job.element);
         logEvent("job", `视频已连续失败 ${count} 次，放弃：${reason}`);
       } else {
-        logEvent("job", `视频失败（第 ${count} 次），稍后重试：${reason}`);
+        logEvent("job", `视频失败（第 ${count} 次），${Math.round(delay / 1000)} 秒后重试：${reason}`);
       }
       if (!job.element.paused && !job.element.ended) job.element.pause();
       reportPlaybackState(false, true);
@@ -3743,7 +3835,7 @@ async function initFloatingWindow() {
         updateTask(job.id, { state: "error", detail: `${reason}，已跳过该视频` });
       } else {
         activeJob = null;
-        updateTask(job.id, { state: "waiting", detail: `${reason}，稍后重试` });
+        updateTask(job.id, { state: "waiting", detail: `${reason}，${Math.round(delay / 1000)} 秒后重试` });
       }
       return;
     }
@@ -4040,6 +4132,12 @@ async function initFloatingWindow() {
   function scan() {
     const videos = [...document.querySelectorAll("video")];
     const documentCount = findDocumentReadersCached().length;
+    // 平台任务点数据预取：readChapterTasks 是同步的，需要缓存里有数据才能用。
+    // 这里异步触发，不阻塞 scan；下次 scan 就能读到。
+    // 脚本版没有 fetchPlatformTasks（它没有 background 通道），所以要先判断存在。
+    if (settings.enabled && window === window.top && typeof fetchPlatformTasks === "function") {
+      fetchPlatformTasks().catch(() => {});
+    }
     // 题目计数：用和 orchestrate 一样的缓存版提取，命中缓存时几乎零开销。
     // 之前 scan 完全不数题，questionCount 永远不上报，汇总后浮窗显示 0 题。
     let detectedQuestionCount = 0;

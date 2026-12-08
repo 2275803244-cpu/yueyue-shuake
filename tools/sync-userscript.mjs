@@ -178,6 +178,10 @@ const DECLS = [
   'const documentProgress = new Map();',
   'let documentReadersCache = { at: 0, href: "", readers: [] };',
   'const DOCUMENT_READERS_TTL_MS = 1500;',
+  'let platformTaskCache = { at: 0, href: "", tasks: [] };',
+  'const videoFailures = new WeakMap();',
+  'const MAX_VIDEO_FAILURES = 3;',
+  'const VIDEO_RETRY_DELAYS = [15000, 45000];',
 ];
 
 for (const decl of DECLS) {
@@ -196,6 +200,10 @@ const HELPERS = [
   'bumpDomGeneration',
   'questionCacheKey',
   'answeredCountOf',
+  'chapterTasksFromPlatform',
+  'markVideoFailed',
+  'videoFailureCount',
+  'canRetryVideo',
 ];
 
 for (const name of HELPERS) {

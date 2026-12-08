@@ -28,8 +28,28 @@ function extractFunction(source, name) {
   if (start < 0) throw new Error(`源码里找不到函数 ${name}`);
   const braceStart = source.indexOf("{", start);
   let depth = 0;
+  let inString = null;
+  let escaped = false;
   for (let index = braceStart; index < source.length; index += 1) {
     const char = source[index];
+    // 跳过字符串/模板字面量里的括号，否则 /video|audio/ 这类正则和 `${}` 会干扰配平
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === inString) inString = null;
+      continue;
+    }
+    if (char === '"' || char === "'" || char === "`") { inString = char; continue; }
+    if (char === "/" && source[index + 1] === "/") {
+      const nl = source.indexOf("\n", index);
+      index = nl < 0 ? source.length : nl;
+      continue;
+    }
+    if (char === "/" && source[index + 1] === "*") {
+      const end = source.indexOf("*/", index + 2);
+      index = end < 0 ? source.length : end + 1;
+      continue;
+    }
     if (char === "{") depth += 1;
     else if (char === "}") {
       depth -= 1;
@@ -154,14 +174,19 @@ function buildSandbox({ source, twin, functions, document: documentStub, isTop =
 }
 
 // publishStatus / logEvent 用沙箱替身，断言的是「有没有提示」，不是渲染细节
-const DETECT_FNS = ["detectTaskKind", "detectTaskFinished", "readChapterTasks", "summarizeChapterTasks", "trackNothingDetected"];
+// v3.9.32 起 readChapterTasks 优先读平台数据，需要 chapterTasksFromPlatform
+// 和 platformTaskCache 一起注入，否则沙箱里会 ReferenceError。
+const DETECT_FNS = ["detectTaskKind", "detectTaskFinished", "chapterTasksFromPlatform", "readChapterTasks", "summarizeChapterTasks", "trackNothingDetected"];
+
+// 平台数据缓存的沙箱替身：测试里默认空，走 DOM 路径
+const DETECT_PRELUDE = `let platformTaskCache = { at: 0, href: "", tasks: [] };`;
 
 // ============================================================
 // 1. 读出「本节还剩什么没做」
 // ============================================================
 function testReadChapterTasks(target) {
   const { source, twin } = target;
-  const fn = DETECT_FNS.map((name) => extractFunction(source, name)).join("\n");
+  const fn = DETECT_PRELUDE + "\n" + DETECT_FNS.map((name) => extractFunction(source, name)).join("\n");
   const { active, tree } = makeCatalog([
     { name: "1.1 导论视频", kindClass: "icon-video", finished: true },
     { name: "1.2 导论课件", kindClass: "icon-document" },
@@ -219,7 +244,7 @@ function testReadChapterTasks(target) {
 // ============================================================
 function testTopFrameOnly(target) {
   const { source, twin } = target;
-  const fn = DETECT_FNS.map((name) => extractFunction(source, name)).join("\n");
+  const fn = DETECT_PRELUDE + "\n" + DETECT_FNS.map((name) => extractFunction(source, name)).join("\n");
   const { active, tree } = makeCatalog([{ name: "1.1 视频", kindClass: "icon-video", finished: true }]);
   const sandbox = buildSandbox({ source, twin, functions: fn, document: makeDocument({ active, tree }), isTop: false });
   const { readChapterTasks } = vm.runInContext("({readChapterTasks})", sandbox);
@@ -232,9 +257,11 @@ function testTopFrameOnly(target) {
 // ============================================================
 function testCompletionVerdict(target) {
   const { source, twin } = target;
-  const names = ["detectTaskKind", "detectTaskFinished", "readChapterTasks", "detectCompletedTask"];
+  // readChapterTasks 现在依赖 chapterTasksFromPlatform 和 platformTaskCache，
+  // 这里必须一起注入，否则沙箱里 ReferenceError。
+  const names = ["detectTaskKind", "detectTaskFinished", "chapterTasksFromPlatform", "readChapterTasks", "detectCompletedTask"];
   if (!twin) names.push("platformCompletion");
-  const fn = names.map((name) => extractFunction(source, name)).join("\n");
+  const fn = DETECT_PRELUDE + "\n" + names.map((name) => extractFunction(source, name)).join("\n");
   // 页面上有别的章节的「答题完成」字样，但本节还有没做的任务点 —— 不能被带跑
   const pending = makeCatalog([{ name: "1.1 视频", kindClass: "icon-video", finished: true }, { name: "1.2 作业", kindClass: "icon-work", unfinished: true }]);
   const sandbox = buildSandbox({
@@ -259,7 +286,7 @@ function testCompletionVerdict(target) {
 function testNothingDetected(target) {
   const { source, twin } = target;
   clock = NOW;
-  const fn = DETECT_FNS.map((name) => extractFunction(source, name)).join("\n");
+  const fn = DETECT_PRELUDE + "\n" + DETECT_FNS.map((name) => extractFunction(source, name)).join("\n");
   const sandbox = buildSandbox({ source, twin, functions: fn, document: makeDocument({}) });
   const { trackNothingDetected } = vm.runInContext("({trackNothingDetected})", sandbox);
 

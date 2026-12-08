@@ -59,14 +59,19 @@ function extractFunction(source, name) {
 
 console.log('\n问题 1：视频失败不再一次拉黑');
 const failBody = extractFunction(content, 'failActiveJob');
-check('有 videoFailures 计数', /videoFailures\.get/.test(failBody));
+check('有 videoFailures 计数', /markVideoFailed|videoFailures\.get/.test(failBody));
 check('有失败上限判断', /count >= MAX_VIDEO_FAILURES/.test(failBody));
 check('达上限才 ignoredVideos.add', /count >= MAX_VIDEO_FAILURES[\s\S]{0,200}?ignoredVideos\.add/.test(failBody));
-check('未达上限时状态是 waiting 而非 error', /state: "waiting", detail: `\$\{reason\}，稍后重试`/.test(failBody));
+check('未达上限时状态是 waiting 而非 error', /state: "waiting", detail: `\$\{reason\}，\$\{Math\.round\(delay \/ 1000\)\} 秒后重试`/.test(failBody));
 
 console.log('\n问题 2：视频没播完不翻页');
-check('未达上限时不设 readyForNavigation', /} else \{[\s\S]{0,300}?activeJob = null;[\s\S]{0,200}?updateTask[\s\S]{0,100}?return;/.test(failBody));
-check('达上限才设 forceNextAfterFailure', /count >= MAX_VIDEO_FAILURES[\s\S]{0,300}?forceNextAfterFailure = true/.test(failBody));
+// failActiveJob 末尾有一处无条件的 readyForNavigation = true，那是给 document/quiz
+// 分支用的；视频分支在达上限时自己赋值后 return，未达上限时也 return 但不赋值。
+// 所以关键是：视频分支内部的那次赋值必须在「达上限」之后。
+const videoBranch = failBody.slice(failBody.indexOf('job.kind === "video"'), failBody.indexOf('job.kind === "document"'));
+check('视频分支里 readyForNavigation 只赋值一次', (videoBranch.match(/readyForNavigation = true/g) || []).length === 1, `出现 ${(videoBranch.match(/readyForNavigation = true/g) || []).length} 次`);
+check('该赋值在达上限分支之后', /count >= MAX_VIDEO_FAILURES[\s\S]*readyForNavigation = true/.test(videoBranch));
+check('未达上限的分支只设 waiting 不设导航', /} else \{[\s\S]{0,200}?state: "waiting"[\s\S]{0,120}?\}/.test(videoBranch) && !/\} else \{[\s\S]{0,300}?readyForNavigation/.test(videoBranch));
 
 console.log('\n问题 3-5：课件循环');
 const docBody = extractFunction(content, 'completeDocumentReader');

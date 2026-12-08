@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         玥玥刷客
 // @namespace    https://github.com/2275803244-cpu/yueyue-shuake
-// @version      3.9.31
+// @version      3.9.32
 // @description  网课学习助手：可拖动浮窗任务台，自动播放视频、阅读课件、切换下一节；接入 Chat Completions 格式的第三方 AI 接口自动答题（学习通章节测验/视频弹题适配，支持多空填空与富文本编辑器）。
 // @author       yueyue
 // @match        *://*.chaoxing.com/*
@@ -1931,6 +1931,12 @@
   // 当前章节还有哪些任务点没做。只有顶层 frame 能读到左侧目录。
   function readChapterTasks() {
     if (window !== window.top) return null;
+    // 平台数据优先：mArg 的 attachments 是学习通自己的任务点事实，
+    // 比扫 DOM 可靠（新版常把状态写在脚本里而不是 class 上）。
+    // 缓存由 fetchPlatformTasks 在 orchestrate 里预取，这里同步读。
+    const fromPlatform = chapterTasksFromPlatform(platformTaskCache.tasks);
+    if (fromPlatform) return fromPlatform;
+
     // 活动章节的选择器：新版学习通（mooc2=1）把目录换成 .chapter_item / h3，
     // 老版是 .posCatalog_select.posCatalog_active。两版都要认。
     // 参考 qhy 脚本的做法：它也是靠 .chapter_item + h3 + innerHTML 里有没有 chapterId 来定位。
@@ -2334,6 +2340,78 @@
     } catch {
       return -1;
     }
+  }
+  let platformTaskCache = { at: 0, href: "", tasks: [] };
+  const videoFailures = new WeakMap();
+  const MAX_VIDEO_FAILURES = 3;
+  const VIDEO_RETRY_DELAYS = [15000, 45000];
+  function chapterTasksFromPlatform(platformTasks) {
+    try {
+      if (!Array.isArray(platformTasks) || !platformTasks.length) return null;
+      const valid = platformTasks.filter((task) => task && (task.jobid || task.mid));
+      if (!valid.length) return null;
+
+      const moduleKind = (module) => {
+        const m = String(module || "").toLowerCase();
+        if (/video|audio|flash/.test(m)) return "视频";
+        if (/doc|pdf|downloadfile|ppt/.test(m)) return "课件";
+        if (/work|exam|homework/.test(m)) return "作业";
+        if (/read|book/.test(m)) return "阅读";
+        if (/live/.test(m)) return "直播";
+        if (/bbs|topic/.test(m)) return "讨论";
+        return "任务";
+      };
+
+      const items = valid.map((task) => {
+        // 完成判定与 platformCompletion 保持一致：
+        // job 为真且 isPassed 为真才算完成；视频类额外允许「进度已满」。
+        let finished;
+        if (!task.job) {
+          finished = true;  // 不是任务点（纯附件），不参与完成度
+        } else if (task.isPassed) {
+          finished = true;
+        } else {
+          const duration = Number(task.duration || 0);
+          const studied = Number(task.studyTotal || 0);
+          const media = /video|audio|flash/i.test(String(task.module || ""));
+          finished = media && duration > 0 && studied >= duration - 3 ? true : false;
+        }
+        return {
+          label: normalizeText(String(task.name || task.module || task.jobid || "")).slice(0, 24),
+          kind: moduleKind(task.module),
+          finished
+        };
+      }).filter((item) => item.label);
+
+      if (!items.length) return null;
+      return {
+        chapter: "",
+        total: items.length,
+        done: items.filter((item) => item.finished === true).length,
+        unknown: 0,
+        pending: items.filter((item) => item.finished === false).map((item) => `${item.kind}·${item.label}`),
+        allFinished: items.every((item) => item.finished === true),
+        source: "platform"
+      };
+    } catch {
+      return null;
+    }
+  }
+  function markVideoFailed(element) {
+    const prev = videoFailures.get(element) || { count: 0, nextAt: 0 };
+    const count = prev.count + 1;
+    const delay = VIDEO_RETRY_DELAYS[Math.min(count - 1, VIDEO_RETRY_DELAYS.length - 1)];
+    videoFailures.set(element, { count, nextAt: Date.now() + delay });
+    return { count, delay };
+  }
+  function videoFailureCount(element) {
+    return (videoFailures.get(element) || { count: 0 }).count;
+  }
+  function canRetryVideo(element) {
+    const rec = videoFailures.get(element);
+    if (!rec) return true;
+    if (rec.count >= MAX_VIDEO_FAILURES) return false;
+    return Date.now() >= rec.nextAt;
   }
   async function completeDocumentReader(reader, index, sliceContext = null) {
     const taskId = `document:${shortFingerprint(`${location.href}:${index}`)}`;
@@ -3048,6 +3126,12 @@
   function scan() {
     const videos = [...document.querySelectorAll("video")];
     const documentCount = findDocumentReadersCached().length;
+    // 平台任务点数据预取：readChapterTasks 是同步的，需要缓存里有数据才能用。
+    // 这里异步触发，不阻塞 scan；下次 scan 就能读到。
+    // 脚本版没有 fetchPlatformTasks（它没有 background 通道），所以要先判断存在。
+    if (settings.enabled && window === window.top && typeof fetchPlatformTasks === "function") {
+      fetchPlatformTasks().catch(() => {});
+    }
     // 题目计数：用和 orchestrate 一样的缓存版提取，命中缓存时几乎零开销。
     // 之前 scan 完全不数题，questionCount 永远不上报，汇总后浮窗显示 0 题。
     let detectedQuestionCount = 0;
