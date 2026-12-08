@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         玥玥刷客
 // @namespace    https://github.com/2275803244-cpu/yueyue-shuake
-// @version      3.9.27
+// @version      3.9.28
 // @description  网课学习助手：可拖动浮窗任务台，自动播放视频、阅读课件、切换下一节；接入 Chat Completions 格式的第三方 AI 接口自动答题（学习通章节测验/视频弹题适配，支持多空填空与富文本编辑器）。
 // @author       yueyue
 // @match        *://*.chaoxing.com/*
@@ -2227,7 +2227,34 @@
     }
     return null;
   }
-  async function completeDocumentReader(reader, index) {
+  const documentFailures = new Map();
+  const MAX_DOCUMENT_FAILURES = 4;
+  const DOCUMENT_RETRY_DELAYS = [10000, 30000, 90000, 180000];
+  const documentProgress = new Map();
+  function markDocumentFailed(key) {
+    const prev = documentFailures.get(key) || { count: 0, nextAt: 0 };
+    const count = prev.count + 1;
+    const delay = DOCUMENT_RETRY_DELAYS[Math.min(count - 1, DOCUMENT_RETRY_DELAYS.length - 1)];
+    documentFailures.set(key, { count, nextAt: Date.now() + delay });
+    return { count, delay };
+  }
+  function isDocumentGivenUp(key) {
+    const rec = documentFailures.get(key);
+    return Boolean(rec && rec.count >= MAX_DOCUMENT_FAILURES);
+  }
+  function canRetryDocument(key) {
+    if (isDocumentGivenUp(key)) return false;
+    const rec = documentFailures.get(key);
+    return !rec || Date.now() >= rec.nextAt;
+  }
+  function getDocumentProgress(key) {
+    if (!documentProgress.has(key)) documentProgress.set(key, { scrollSteps: 0, pageClicks: 0 });
+    return documentProgress.get(key);
+  }
+  function clearDocumentProgress(key) {
+    documentProgress.delete(key);
+  }
+  async function completeDocumentReader(reader, index, sliceContext = null) {
     const taskId = `document:${shortFingerprint(`${location.href}:${index}`)}`;
     const documentKey = `${location.href}:${index}`;
     if (completedDocumentReaders.has(documentKey)) return true;
@@ -2236,7 +2263,6 @@
       updateTask(taskId, { label, type: "document", state: "waiting", detail: "等待课件子页面接管阅读" });
       return false;
     }
-    let pageClicks = 0;
     let stableAtEnd = 0;
     let lastScrollSum = -1;
     let idleSteps = 0;
@@ -2256,14 +2282,35 @@
     const MAX_SCROLL_STEPS = 40;
     const MAX_PAGE_CLICKS = 200;
     const STEP_DELAY_MS = 350;
-    let scrollSteps = 0;
+    // 时间片模式：视频正在播时，课件每次只推进这么多步就让出调度权，
+    // 避免长时间独占导致视频进度停滞或界面无响应。下一轮调度会接着推进。
+    const TIME_SLICE_STEPS = 8;
+    const sliceMode = Boolean(sliceContext?.timeSliced);
+    // 跨轮次进度：时间片模式下必须接着上一轮的位置继续，否则永远滚不到底
+    const progress = getDocumentProgress(documentKey);
+    let scrollSteps = progress.scrollSteps || 0;
+    let pageClicks = progress.pageClicks || 0;
+    let slicedSteps = 0;
 
     while (settings.enabled && settings.autoReadDocuments) {
       if (scrollSteps >= MAX_SCROLL_STEPS && pageClicks >= MAX_PAGE_CLICKS) break;
       if (!reader.isConnected && reader !== document.documentElement) break;
+      // 时间片到点就让出：返回 false 表示「还没读完」，但 activeJob 会被清掉，
+      // 下一轮调度重新发现这个课件并接着推进。视频因此能持续播放不被饿死。
+      if (sliceMode && slicedSteps >= TIME_SLICE_STEPS) {
+        updateTask(taskId, {
+          state: "waiting",
+          detail: `课件推进中（视频同时播放）· 已滚 ${scrollSteps} 屏${pageClicks ? ` · 翻 ${pageClicks} 页` : ""}，稍后继续`
+        });
+        return false;
+      }
       const result = scrollReaderToEnd(reader);
       if (!result.complete) {
         scrollSteps += 1;
+        slicedSteps += 1;
+        // 保存进度，下一轮时间片接着滚
+        progress.scrollSteps = scrollSteps;
+        progress.pageClicks = pageClicks;
         if (scrollSteps > MAX_SCROLL_STEPS) break;
         // 滚了却没有实际位移：说明选到的容器根本滚不动（常见于把工具栏/固定层误当阅读区）。
         // 连续几步仍不动就直接退出，别空转到上限后误报“超步”。
@@ -2288,6 +2335,7 @@
       if (tabs) {
         if (!tabs.hasNext) {
           completedDocumentReaders.add(documentKey);
+          clearDocumentProgress(documentKey);
           updateTask(taskId, { state: "done", detail: `课件已读到最后一页（共 ${tabs.total} 页）` });
           publishStatus({ phase: "done", message: "教学课件已阅读完成，准备处理下一项任务" });
           return true;
@@ -2295,6 +2343,8 @@
         const nextTab = tabs.tabs[tabs.activeIndex + 1];
         if (nextTab) {
           pageClicks += 1;
+        progress.pageClicks = pageClicks; progress.scrollSteps = scrollSteps;
+          progress.pageClicks = pageClicks; progress.scrollSteps = scrollSteps;
           updateTask(taskId, { state: "running", detail: `正在翻到第 ${tabs.activeIndex + 2}/${tabs.total} 页` });
           nextTab.click();
           await new Promise((resolve) => setTimeout(resolve, 800));
@@ -2312,6 +2362,7 @@
           || /(^|\s)(disabled|is-disabled)(\s|$)/i.test(nextPage.className || "");
         if (deadButton) {
           completedDocumentReaders.add(documentKey);
+          clearDocumentProgress(documentKey);
           updateTask(taskId, { state: "done", detail: `课件已到最后一页${pageClicks ? ` · 翻页 ${pageClicks} 次` : ""}` });
           publishStatus({ phase: "done", message: "教学课件已阅读完成，准备处理下一项任务" });
           return true;
@@ -2320,6 +2371,7 @@
         // 点前记特征，点后对比是否真换页
         const beforeSignature = pageSignature(reader);
         pageClicks += 1;
+        progress.pageClicks = pageClicks; progress.scrollSteps = scrollSteps;
         updateTask(taskId, { state: "running", detail: `已读到当前页末尾，正在翻到第 ${pageClicks + 1} 页` });
         nextPage.click();
         await new Promise((resolve) => setTimeout(resolve, 800));
@@ -2330,6 +2382,7 @@
           stalledPageClicks += 1;
           if (stalledPageClicks >= 3) {
             completedDocumentReaders.add(documentKey);
+          clearDocumentProgress(documentKey);
             updateTask(taskId, { state: "done", detail: `翻页无变化，判定已到最后一页${pageClicks ? ` · 翻页 ${pageClicks} 次` : ""}` });
             publishStatus({ phase: "done", message: "课件已到最后一页，准备处理下一项任务" });
             return true;
@@ -2344,6 +2397,7 @@
       stableAtEnd += 1;
       if (stableAtEnd >= 2) {
         completedDocumentReaders.add(documentKey);
+          clearDocumentProgress(documentKey);
         updateTask(taskId, { state: "done", detail: `课件已读到末尾${pageClicks ? ` · 翻页 ${pageClicks} 次` : ""}` });
         publishStatus({ phase: "done", message: "教学课件已阅读完成，准备处理下一项任务" });
         return true;

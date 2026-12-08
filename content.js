@@ -59,7 +59,36 @@
   let readyForNavigation = false;
   let forceNextAfterFailure = false;
   const ignoredVideos = new WeakSet();
-  const failedDocumentReaders = new Set();
+  // 课件失败记录改成「带冷却的可重试表」，而不是永久黑名单。
+  //
+  // 原实现：failedDocumentReaders 是 Set，一旦某个课件失败就永远不再处理。
+  // 症状就是用户遇到的「有视频又有 PPT 时不会去滑 PPT」——PPT 第一次尝试因为
+  // 视频在播、页面抖动等原因失败，之后被永久跳过，本节就卡在 PPT 那块。
+  //
+  // 新实现：记录失败次数和下次可重试时间。间隔递增（10s/30s/90s），
+  // 超过 MAX_DOCUMENT_FAILURES 次才真正放弃，避免真的坏课件无限重试。
+  const documentFailures = new Map(); // documentKey -> { count, nextAt }
+  const MAX_DOCUMENT_FAILURES = 4;
+  const DOCUMENT_RETRY_DELAYS = [10000, 30000, 90000, 180000];
+
+  function markDocumentFailed(key) {
+    const prev = documentFailures.get(key) || { count: 0, nextAt: 0 };
+    const count = prev.count + 1;
+    const delay = DOCUMENT_RETRY_DELAYS[Math.min(count - 1, DOCUMENT_RETRY_DELAYS.length - 1)];
+    documentFailures.set(key, { count, nextAt: Date.now() + delay });
+    return { count, delay };
+  }
+
+  function isDocumentGivenUp(key) {
+    const rec = documentFailures.get(key);
+    return Boolean(rec && rec.count >= MAX_DOCUMENT_FAILURES);
+  }
+
+  function canRetryDocument(key) {
+    if (isDocumentGivenUp(key)) return false;
+    const rec = documentFailures.get(key);
+    return !rec || Date.now() >= rec.nextAt;
+  }
   const ignoredQuizFingerprints = new Set();
   const completedQuizJobs = new Set();
   const VIDEO_JOB_STALL_MS = 180000;
@@ -2265,7 +2294,27 @@ async function initFloatingWindow() {
     }
   }
 
-  async function completeDocumentReader(reader, index) {
+  /**
+   * 课件跨轮次的进度记忆。
+   *
+   * 时间片模式下每轮只推进 8 步就让出，如果进度不跨轮保存，下一轮又从
+   * scrollSteps=0 开始，永远滚不到底。这里按 documentKey 记住已经推进的
+   * 屏数和翻页数，下一轮接着来。
+   *
+   * 清理时机：课件读完 / 判定放弃 / URL 变化时清空。
+   */
+  const documentProgress = new Map(); // documentKey -> { scrollSteps, pageClicks }
+
+  function getDocumentProgress(key) {
+    if (!documentProgress.has(key)) documentProgress.set(key, { scrollSteps: 0, pageClicks: 0 });
+    return documentProgress.get(key);
+  }
+
+  function clearDocumentProgress(key) {
+    documentProgress.delete(key);
+  }
+
+  async function completeDocumentReader(reader, index, sliceContext = null) {
     const taskId = `document:${shortFingerprint(`${location.href}:${index}`)}`;
     const documentKey = `${location.href}:${index}`;
     if (completedDocumentReaders.has(documentKey)) return true;
@@ -2274,7 +2323,6 @@ async function initFloatingWindow() {
       updateTask(taskId, { label, type: "document", state: "waiting", detail: "等待课件子页面接管阅读" });
       return false;
     }
-    let pageClicks = 0;
     let stableAtEnd = 0;
     let lastScrollSum = -1;
     let idleSteps = 0;
@@ -2294,14 +2342,35 @@ async function initFloatingWindow() {
     const MAX_SCROLL_STEPS = 40;
     const MAX_PAGE_CLICKS = 200;
     const STEP_DELAY_MS = 350;
-    let scrollSteps = 0;
+    // 时间片模式：视频正在播时，课件每次只推进这么多步就让出调度权，
+    // 避免长时间独占导致视频进度停滞或界面无响应。下一轮调度会接着推进。
+    const TIME_SLICE_STEPS = 8;
+    const sliceMode = Boolean(sliceContext?.timeSliced);
+    // 跨轮次进度：时间片模式下必须接着上一轮的位置继续，否则永远滚不到底
+    const progress = getDocumentProgress(documentKey);
+    let scrollSteps = progress.scrollSteps || 0;
+    let pageClicks = progress.pageClicks || 0;
+    let slicedSteps = 0;
 
     while (settings.enabled && settings.autoReadDocuments) {
       if (scrollSteps >= MAX_SCROLL_STEPS && pageClicks >= MAX_PAGE_CLICKS) break;
       if (!reader.isConnected && reader !== document.documentElement) break;
+      // 时间片到点就让出：返回 false 表示「还没读完」，但 activeJob 会被清掉，
+      // 下一轮调度重新发现这个课件并接着推进。视频因此能持续播放不被饿死。
+      if (sliceMode && slicedSteps >= TIME_SLICE_STEPS) {
+        updateTask(taskId, {
+          state: "waiting",
+          detail: `课件推进中（视频同时播放）· 已滚 ${scrollSteps} 屏${pageClicks ? ` · 翻 ${pageClicks} 页` : ""}，稍后继续`
+        });
+        return false;
+      }
       const result = scrollReaderToEnd(reader);
       if (!result.complete) {
         scrollSteps += 1;
+        slicedSteps += 1;
+        // 保存进度，下一轮时间片接着滚
+        progress.scrollSteps = scrollSteps;
+        progress.pageClicks = pageClicks;
         if (scrollSteps > MAX_SCROLL_STEPS) break;
         // 滚了却没有实际位移：说明选到的容器根本滚不动（常见于把工具栏/固定层误当阅读区）。
         // 连续几步仍不动就直接退出，别空转到上限后误报“超步”。
@@ -2326,6 +2395,7 @@ async function initFloatingWindow() {
       if (tabs) {
         if (!tabs.hasNext) {
           completedDocumentReaders.add(documentKey);
+          clearDocumentProgress(documentKey);
           updateTask(taskId, { state: "done", detail: `课件已读到最后一页（共 ${tabs.total} 页）` });
           publishStatus({ phase: "done", message: "教学课件已阅读完成，准备处理下一项任务" });
           return true;
@@ -2333,6 +2403,8 @@ async function initFloatingWindow() {
         const nextTab = tabs.tabs[tabs.activeIndex + 1];
         if (nextTab) {
           pageClicks += 1;
+        progress.pageClicks = pageClicks; progress.scrollSteps = scrollSteps;
+          progress.pageClicks = pageClicks; progress.scrollSteps = scrollSteps;
           updateTask(taskId, { state: "running", detail: `正在翻到第 ${tabs.activeIndex + 2}/${tabs.total} 页` });
           nextTab.click();
           await new Promise((resolve) => setTimeout(resolve, 800));
@@ -2350,6 +2422,7 @@ async function initFloatingWindow() {
           || /(^|\s)(disabled|is-disabled)(\s|$)/i.test(nextPage.className || "");
         if (deadButton) {
           completedDocumentReaders.add(documentKey);
+          clearDocumentProgress(documentKey);
           updateTask(taskId, { state: "done", detail: `课件已到最后一页${pageClicks ? ` · 翻页 ${pageClicks} 次` : ""}` });
           publishStatus({ phase: "done", message: "教学课件已阅读完成，准备处理下一项任务" });
           return true;
@@ -2358,6 +2431,7 @@ async function initFloatingWindow() {
         // 点前记特征，点后对比是否真换页
         const beforeSignature = pageSignature(reader);
         pageClicks += 1;
+        progress.pageClicks = pageClicks; progress.scrollSteps = scrollSteps;
         updateTask(taskId, { state: "running", detail: `已读到当前页末尾，正在翻到第 ${pageClicks + 1} 页` });
         nextPage.click();
         await new Promise((resolve) => setTimeout(resolve, 800));
@@ -2368,6 +2442,7 @@ async function initFloatingWindow() {
           stalledPageClicks += 1;
           if (stalledPageClicks >= 3) {
             completedDocumentReaders.add(documentKey);
+          clearDocumentProgress(documentKey);
             updateTask(taskId, { state: "done", detail: `翻页无变化，判定已到最后一页${pageClicks ? ` · 翻页 ${pageClicks} 次` : ""}` });
             publishStatus({ phase: "done", message: "课件已到最后一页，准备处理下一项任务" });
             return true;
@@ -2382,6 +2457,7 @@ async function initFloatingWindow() {
       stableAtEnd += 1;
       if (stableAtEnd >= 2) {
         completedDocumentReaders.add(documentKey);
+          clearDocumentProgress(documentKey);
         updateTask(taskId, { state: "done", detail: `课件已读到末尾${pageClicks ? ` · 翻页 ${pageClicks} 次` : ""}` });
         publishStatus({ phase: "done", message: "教学课件已阅读完成，准备处理下一项任务" });
         return true;
@@ -3496,10 +3572,24 @@ async function initFloatingWindow() {
     if (settings.autoReadDocuments) {
       const index = readers.findIndex((reader, readerIndex) => {
         const key = `${location.href}:${readerIndex}`;
-        return reader.isConnected !== false && !completedDocumentReaders.has(key) && !failedDocumentReaders.has(key);
+        return reader.isConnected !== false && !completedDocumentReaders.has(key) && canRetryDocument(key);
       });
       if (index >= 0) {
-        return { kind: "document", id: `document:${shortFingerprint(`${location.href}:${index}`)}`, element: readers[index], index, documentKey: `${location.href}:${index}` };
+        const key = `${location.href}:${index}`;
+        // 视频正在播放时，课件仍然要推进 —— 但不能抢占视频。
+        // 原实现里课件无条件排在视频前面，导致「视频在播 → 转去滚 PPT →
+        // PPT 卡住 → 视频被搁置」；反过来如果视频先占住 activeJob，
+        // 课件又永远轮不到（用户看到的「有视频和 PPT 时不滑 PPT」）。
+        // 这里改成：视频正在正常播放时，课件以「限时推进」的方式插入，
+        // 每次只滚一段就让回，两边都不饿死。
+        const videoPlaying = pendingVideos().some((v) => !v.paused && !v.ended);
+        if (videoPlaying) {
+          return {
+            kind: "document", id: `document:${shortFingerprint(key)}`, element: readers[index],
+            index, documentKey: key, timeSliced: true,
+          };
+        }
+        return { kind: "document", id: `document:${shortFingerprint(key)}`, element: readers[index], index, documentKey: key };
       }
     }
     const video = pendingVideos()[0];
@@ -3527,7 +3617,13 @@ async function initFloatingWindow() {
       reportPlaybackState(false, true);
       clearStallWatch(job.element);
     } else if (job.kind === "document") {
-      failedDocumentReaders.add(job.documentKey);
+      const { count, delay } = markDocumentFailed(job.documentKey);
+      if (count >= MAX_DOCUMENT_FAILURES) {
+        clearDocumentProgress(job.documentKey);
+        logEvent("job", `课件已连续失败 ${count} 次，放弃：${reason}`);
+      } else {
+        logEvent("job", `课件失败（第 ${count} 次），${Math.round(delay / 1000)} 秒后重试：${reason}`);
+      }
     } else if (job.kind === "quiz") {
       ignoredQuizFingerprints.add(job.key);
       reportVideoQuizState(false);
@@ -3572,9 +3668,16 @@ async function initFloatingWindow() {
         failActiveJob("课件节点已被页面移除");
         return;
       }
-      const complete = await completeDocumentReader(job.element, job.index);
-      if (complete) finishActiveJob(true);
-      else failActiveJob("课件在限定步骤内未能读完");
+      const complete = await completeDocumentReader(job.element, job.index, job);
+      if (complete) {
+        finishActiveJob(true);
+      } else if (job.timeSliced) {
+        // 时间片让出：不是失败，不记失败次数，直接放掉 activeJob
+        // 让下一轮调度重新发现这个课件接着推进。
+        finishActiveJob(false);
+      } else {
+        failActiveJob("课件在限定步骤内未能读完");
+      }
       return;
     }
 

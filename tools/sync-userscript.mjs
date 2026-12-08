@@ -1,9 +1,8 @@
 /**
- * 把 content.js 里的三处改动同步到 userscript/yueyue-shuake.user.js。
+ * 把 content.js 的改动同步到 userscript/yueyue-shuake.user.js。
  *
- * 为什么用脚本而不是手改：两个文件的函数体必须逐字一致，
- * v3.9.1-detection.test.mjs 会抽取两边的函数源码做字符串比对，
- * 任何一处不同都会让测试红。
+ * 为什么用脚本：两个文件的函数体必须逐字一致，v3.9.1-detection.test.mjs
+ * 会抽取两边函数源码做字符串比对，差一个空格都会红。
  *
  * 用法：node tools/sync-userscript.mjs
  */
@@ -15,161 +14,196 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const extPath = path.join(root, 'content.js');
 const userPath = path.join(root, 'userscript', 'yueyue-shuake.user.js');
 
-/** 按大括号配平抽出函数（含前面的 async 和缩进） */
+/**
+ * 抽出一个函数的完整源码。
+ *
+ * 用大括号配平定位函数结尾，但跳过字符串和模板字面量里的括号——
+ * 之前的实现被模板字符串里的 `${...}` 干扰，会提前或延后截断。
+ * 也不能用「下一个 function」当边界：函数后面常跟着变量声明块
+ * （let xxx = ...），那样会把声明吞进函数体，导致重复声明。
+ */
 function extractFunction(source, name) {
-  const pattern = new RegExp(`\\n  (?:async )?function ${name}\\(`);
+  const pattern = new RegExp(`\\n[ \\t]*(?:async )?function ${name}\\(`);
   const match = source.match(pattern);
   if (!match) throw new Error(`找不到函数 ${name}`);
   const start = match.index + 1;
   const braceStart = source.indexOf('{', start);
+  if (braceStart < 0) throw new Error(`函数 ${name} 没有函数体`);
+
   let depth = 0;
-  for (let i = braceStart; i < source.length; i += 1) {
-    if (source[i] === '{') depth += 1;
-    else if (source[i] === '}') {
+  let i = braceStart;
+  let inString = null; // ' " `
+  let escaped = false;
+
+  while (i < source.length) {
+    const ch = source[i];
+
+    if (inString) {
+      if (escaped) { escaped = false; }
+      else if (ch === '\\') { escaped = true; }
+      else if (ch === inString) { inString = null; }
+      i += 1;
+      continue;
+    }
+
+    if (ch === '"' || ch === "'" || ch === '`') { inString = ch; i += 1; continue; }
+    // 行注释和块注释
+    if (ch === '/' && source[i + 1] === '/') {
+      const nl = source.indexOf('\n', i);
+      i = nl < 0 ? source.length : nl + 1;
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '*') {
+      const end = source.indexOf('*/', i + 2);
+      i = end < 0 ? source.length : end + 2;
+      continue;
+    }
+
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
       depth -= 1;
       if (depth === 0) return source.slice(start, i + 1);
     }
+    i += 1;
   }
   throw new Error(`函数 ${name} 大括号不配平`);
 }
 
-/** 用新函数体替换目标文件里的同名函数 */
 function replaceFunction(targetSource, name, newBody) {
-  const pattern = new RegExp(`\\n  (?:async )?function ${name}\\(`);
+  const pattern = new RegExp(`\\n[ \\t]*(?:async )?function ${name}\\(`);
   const match = targetSource.match(pattern);
-  if (!match) throw new Error(`目标文件里找不到函数 ${name}`);
+  if (!match) return null;
   const start = match.index + 1;
   const braceStart = targetSource.indexOf('{', start);
+  if (braceStart < 0) return null;
+
   let depth = 0;
-  let end = -1;
-  for (let i = braceStart; i < targetSource.length; i += 1) {
-    if (targetSource[i] === '{') depth += 1;
-    else if (targetSource[i] === '}') {
-      depth -= 1;
-      if (depth === 0) { end = i + 1; break; }
+  let i = braceStart;
+  let inString = null;
+  let escaped = false;
+
+  while (i < targetSource.length) {
+    const ch = targetSource[i];
+    if (inString) {
+      if (escaped) { escaped = false; }
+      else if (ch === '\\') { escaped = true; }
+      else if (ch === inString) { inString = null; }
+      i += 1;
+      continue;
     }
+    if (ch === '"' || ch === "'" || ch === '`') { inString = ch; i += 1; continue; }
+    if (ch === '/' && targetSource[i + 1] === '/') {
+      const nl = targetSource.indexOf('\n', i);
+      i = nl < 0 ? targetSource.length : nl + 1;
+      continue;
+    }
+    if (ch === '/' && targetSource[i + 1] === '*') {
+      const end = targetSource.indexOf('*/', i + 2);
+      i = end < 0 ? targetSource.length : end + 2;
+      continue;
+    }
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        return targetSource.slice(0, start) + newBody + targetSource.slice(i + 1);
+      }
+    }
+    i += 1;
   }
-  if (end < 0) throw new Error(`目标函数 ${name} 大括号不配平`);
-  return targetSource.slice(0, start) + newBody + targetSource.slice(end);
+  return null;
+}
+
+/** 在某个函数前面插入一段代码（如果目标文件里还没有） */
+function insertBefore(targetSource, anchorName, snippet) {
+  const pattern = new RegExp(`\\n[ \\t]*(?:async )?function ${anchorName}\\(`);
+  const match = targetSource.match(pattern);
+  if (!match) throw new Error(`找不到插入锚点 ${anchorName}`);
+  const at = match.index + 1;
+  return targetSource.slice(0, at) + snippet + '\n' + targetSource.slice(at);
 }
 
 const ext = readFileSync(extPath, 'utf8');
 let user = readFileSync(userPath, 'utf8');
 
-// 1. 同步 detectTaskFinished 和 readChapterTasks（已有函数，直接替换）
-for (const name of ['detectTaskFinished', 'readChapterTasks', 'completeDocumentReader', 'perBlankValuesFor', 'collectTextPayload', 'pageSignature']) {
+// ---------------------------------------------------------------- 直接替换的已有函数
+// 注意：discoverNextJob / runActiveJob 只存在于扩展版（扩展版有任务调度器），
+// 脚本版是「顺序遍历所有课件」的架构，没有这两个函数，跳过是正常的。
+const REPLACE = [
+  'detectTaskFinished',
+  'readChapterTasks',
+  'completeDocumentReader',
+  'scan',
+  'renderFloatingStatus',
+  'perBlankValuesFor',
+  'collectTextPayload',
+  'pageSignature',
+  'countBlanks',
+  'countQuestionsForStatus',
+  'findDocumentReadersCached',
+  'countBlankQuestionsInFrame',
+  'documentTabs',
+];
+
+for (const name of REPLACE) {
   const body = extractFunction(ext, name);
-  if (new RegExp(`\\n[ \\t]*(?:async )?function ${name}\\(`).test(user)) {
-    user = replaceFunction(user, name, body);
+  const next = replaceFunction(user, name, body);
+  if (next) {
+    user = next;
     console.log(`  已同步 ${name}`);
   } else {
-    // 目标文件没有就插在 scan 前面
-    const anchorMatch = user.match(/\n((?:[ \t]*\/\/[^\n]*\n)*)([ \t]*)function scan\(/);
-    if (!anchorMatch) throw new Error(`找不到插入锚点来放 ${name}`);
-    const commentBlock = anchorMatch[1];
-    const insertAt = anchorMatch.index + 1;
-    user = user.slice(0, insertAt) + `${body}\n\n${commentBlock}` + user.slice(insertAt + commentBlock.length);
+    console.log(`  跳过 ${name}（目标文件没有）`);
+  }
+}
+
+// ---------------------------------------------------------------- 需要新增的声明和辅助函数
+const DECLS = [
+  'const documentFailures = new Map();',
+  'const MAX_DOCUMENT_FAILURES = 4;',
+  'const DOCUMENT_RETRY_DELAYS = [10000, 30000, 90000, 180000];',
+  'const documentProgress = new Map();',
+  'let documentReadersCache = { at: 0, href: "", readers: [] };',
+  'const DOCUMENT_READERS_TTL_MS = 1500;',
+];
+
+for (const decl of DECLS) {
+  if (user.includes(decl)) continue;
+  // 插在 completeDocumentReader 前面（那里是课件相关代码的起点）
+  user = insertBefore(user, 'completeDocumentReader', `  ${decl}`);
+  console.log(`  已补 ${decl}`);
+}
+
+const HELPERS = [
+  'markDocumentFailed',
+  'isDocumentGivenUp',
+  'canRetryDocument',
+  'getDocumentProgress',
+  'clearDocumentProgress',
+];
+
+for (const name of HELPERS) {
+  const body = extractFunction(ext, name);
+  const next = replaceFunction(user, name, body);
+  if (next) {
+    user = next;
+    console.log(`  已更新 ${name}`);
+  } else {
+    user = insertBefore(user, 'completeDocumentReader', body);
     console.log(`  已插入 ${name}`);
   }
 }
 
-// 1b. countQuestionsForStatus / findDocumentReadersCached 都是新增函数，插在 scan 前面
-for (const helper of ['findDocumentReadersCached', 'countQuestionsForStatus']) {
-  const hasIt = new RegExp(`function ${helper}\\s*\\(`).test(user);
-  const body = extractFunction(ext, helper);
-  if (!hasIt) {
-    const anchorMatch = user.match(/\n((?:[ \t]*\/\/[^\n]*\n)*)([ \t]*)function scan\(/);
-    if (!anchorMatch) throw new Error('目标文件里找不到 scan 作为插入锚点');
-    const commentBlock = anchorMatch[1];
-    const insertAt = anchorMatch.index + 1;
-    user = user.slice(0, insertAt) + `${body}\n\n${commentBlock}` + user.slice(insertAt + commentBlock.length);
-    console.log(`  已插入 ${helper}`);
-  } else {
-    user = replaceFunction(user, helper, body);
-    console.log(`  已更新 ${helper}`);
+// ---------------------------------------------------------------- 去重保护
+// 同步脚本重复跑会插重复声明，这里做一次兜底检查
+const dupCheck = new Map();
+for (const line of user.split('\n')) {
+  const key = line.trim();
+  if (/^(const|let)\s+(documentFailures|documentProgress|documentReadersCache|MAX_DOCUMENT_FAILURES|DOCUMENT_RETRY_DELAYS|DOCUMENT_READERS_TTL_MS)\b/.test(key)) {
+    dupCheck.set(key, (dupCheck.get(key) || 0) + 1);
   }
 }
-
-// findDocumentReadersCached 依赖的缓存变量也要补
-if (!/let documentReadersCache\s*=/.test(user)) {
-  const decl = `  let documentReadersCache = { at: 0, href: "", readers: [] };\n  const DOCUMENT_READERS_TTL_MS = 1500;\n\n`;
-  const idx = user.indexOf('function findDocumentReadersCached');
-  if (idx > 0) {
-    const lineStart = user.lastIndexOf('\n', idx) + 1;
-    user = user.slice(0, lineStart) + decl + user.slice(lineStart);
-    console.log('  已补 documentReadersCache 声明');
-  }
-}
-
-// 1c. scan 函数整体同步（里面新增了 detectedQuestionCount）
-{
-  const body = extractFunction(ext, 'scan');
-  user = replaceFunction(user, 'scan', body);
-  console.log('  已同步 scan');
-}
-
-// 1d. renderFloatingStatus 整体同步（里面新增了 AI 提示兜底刷新）
-{
-  const body = extractFunction(ext, 'renderFloatingStatus');
-  user = replaceFunction(user, 'renderFloatingStatus', body);
-  console.log('  已同步 renderFloatingStatus');
-}
-
-// 1e. refreshAiHint 同步（新增了限流时间戳）。脚本版可能没有这个函数，缺失就跳过。
-if (/\n  async function refreshAiHint\(/.test(user)) {
-  const body = extractFunction(ext, 'refreshAiHint');
-  user = replaceFunction(user, 'refreshAiHint', body);
-  console.log('  已同步 refreshAiHint');
-} else {
-  console.log('  脚本版无 refreshAiHint，跳过');
-}
-
-// 2. 新增 countBlankQuestionsInFrame（目标文件里还没有）
-if (!/function countBlankQuestionsInFrame\s*\(/.test(user)) {
-  const body = extractFunction(ext, 'countBlankQuestionsInFrame');
-  // 插在 goNext 前面，并保持 2 空格缩进（与 content.js 一致）。
-  // 注意：goNext 前面可能已经有注释行，要插在注释之前，不能把注释和函数拆开。
-  const anchorMatch = user.match(/\n((?:[ \t]*\/\/[^\n]*\n)*)([ \t]*)async function goNext\(/);
-  if (!anchorMatch) throw new Error('目标文件里找不到 goNext 作为插入锚点');
-  const commentBlock = anchorMatch[1];
-  const insertAt = anchorMatch.index + 1;
-  const insertion = `${body}\n\n${commentBlock}`;
-  user = user.slice(0, insertAt) + insertion + user.slice(insertAt + commentBlock.length);
-  console.log('  已插入 countBlankQuestionsInFrame');
-} else {
-  const body = extractFunction(ext, 'countBlankQuestionsInFrame');
-  user = replaceFunction(user, 'countBlankQuestionsInFrame', body);
-  console.log('  已更新 countBlankQuestionsInFrame');
-}
-
-// 3. goNext 里新增的「空白题不许跳」闸门
-if (!/countBlankQuestionsInFrame\(\)/.test(user.replace(/function countBlankQuestionsInFrame[\s\S]*?\n  \}/, ''))) {
-  const gate = `    // 死循环防护：本节还留着空白题（作业/测验页），就不能跳下一节。
-    // 否则会出现「判定完成 → 跳转 → 平台弹窗说还有任务点 → 点去完成 → 回到本节 → 再跳」
-    // 的无限往复，用户看到的就是「卡住了」。空白题必须先处理（答题或手动跳过）。
-    if (!force) {
-      const blank = countBlankQuestionsInFrame();
-      if (blank > 0) {
-        updateTask("navigation", {
-          label: "切换下一节",
-          type: "navigation",
-          state: "waiting",
-          detail: \`本节还有 \${blank} 道题未作答，先处理题目再跳转\`
-        });
-        publishStatus({ phase: "answering", message: \`本节还有 \${blank} 道题没答，已暂停跳转\` });
-        clearTimeout(quizDeferredNextTimer);
-        quizDeferredNextTimer = setTimeout(() => goNext(), 3000);
-        return;
-      }
-    }
-    if (handleIncompleteTaskDialog()) return;`;
-  if (!/if \(handleIncompleteTaskDialog\(\)\) return;/.test(user)) {
-    throw new Error('目标文件里找不到 handleIncompleteTaskDialog 锚点');
-  }
-  user = user.replace('    if (handleIncompleteTaskDialog()) return;', gate);
-  console.log('  已插入空白题闸门');
-} else {
-  console.log('  空白题闸门已存在，跳过');
+for (const [line, count] of dupCheck) {
+  if (count > 1) throw new Error(`检测到重复声明（${count} 次）：${line}`);
 }
 
 writeFileSync(userPath, user, 'utf8');
