@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         玥玥刷客
 // @namespace    https://github.com/2275803244-cpu/yueyue-shuake
-// @version      3.9.29
+// @version      3.9.30
 // @description  网课学习助手：可拖动浮窗任务台，自动播放视频、阅读课件、切换下一节；接入 Chat Completions 格式的第三方 AI 接口自动答题（学习通章节测验/视频弹题适配，支持多空填空与富文本编辑器）。
 // @author       yueyue
 // @match        *://*.chaoxing.com/*
@@ -1274,10 +1274,45 @@
       target.dispatchEvent(new Event("input", { bubbles: true }));
       target.dispatchEvent(new Event("change", { bubbles: true }));
     };
+
+    /**
+     * 学习通填空题的「三路同写」。
+     *
+     * 参考大学搜题酱插件（SideBar.js）的做法：它对每个 .blankItemDiv 里的
+     * 三种可能结构都写一遍，不判断哪个生效——
+     *   1. textarea.value
+     *   2. .InpDIV 的 innerHTML（学习通提交时读这个）
+     *   3. iframe 里的 <p>
+     * 因为不同版本的填空题用不同结构，全写最保险。
+     *
+     * 我们之前只写 textarea 和 contenteditable，漏了 .InpDIV，
+     * 而学习通提交时恰恰可能只读 InpDIV 的内容。
+     */
+    const writeInpDiv = (scope, text) => {
+      try {
+        for (const holder of scope?.querySelectorAll?.("[id^='inpDiv'], .InpDIV") || []) {
+          if (String(holder.textContent || "").trim() === text.trim()) continue;
+          holder.innerHTML = `<p>${text}</p>`;
+        }
+      } catch { /* 结构异常就跳过这一路 */ }
+    };
+
     if (control.isContentEditable || control.getAttribute?.("contenteditable") === "true") {
       control.focus?.();
-      control.textContent = value;
+      // 优先走 execCommand 输入管线：UEditor 这类富文本只认自己的事件流，直接改 DOM 会被它按内部空模型回滚
+      let inserted = false;
+      try {
+        const doc = control.ownerDocument;
+        const selection = doc.getSelection();
+        const range = doc.createRange();
+        range.selectNodeContents(control);
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+        inserted = doc.execCommand("insertText", false, value);
+      } catch {}
+      if (!inserted) control.textContent = value;
       dispatch(control);
+      // UEditor 双写：把答案同步到同一空/同题的原生 textarea，兼容平台只读其一
       const frame = editableFrameByBody.get(control);
       const host = frame?.closest?.(".blankItemDiv, li") || null;
       for (const textarea of host?.querySelectorAll("textarea") || []) {
@@ -1287,13 +1322,19 @@
           dispatch(textarea);
         }
       }
-      return;
+      // 第三路：InpDIV（学习通提交时读它）
+      writeInpDiv(host || control.closest?.(".blankItemDiv"), value);
+      return (control.textContent || "").trim() === value.trim();
     }
     const prototype = control instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
     const setter = Object.getOwnPropertyDescriptor(prototype, "value")?.set;
     if (setter) setter.call(control, value);
     else control.value = value;
     dispatch(control);
+    // 原生控件这一路也要同步 InpDIV：同一个 .blankItemDiv 里可能同时有
+    // textarea 和 InpDIV，平台读哪个不确定，两边都写上。
+    writeInpDiv(control.closest?.(".blankItemDiv") || control.parentElement, value);
+    return String(control.value ?? "").trim() === value.trim();
   }
 
   let lastFillReport = [];

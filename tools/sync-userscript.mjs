@@ -143,6 +143,7 @@ const REPLACE = [
   'findDocumentReadersCached',
   'countBlankQuestionsInFrame',
   'documentTabs',
+  'setTextControl',
   // 注意：extractQuestions 暂不同步。脚本版和扩展版的 extractQuestions 在
   // 视频播放路径上有差异，强行同步会让 captcha-pause / cross-frame-playback
   // 两个测试红。等两版架构统一后再处理。
