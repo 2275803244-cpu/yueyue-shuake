@@ -58,9 +58,11 @@ function blanks(count, answer) {
 }
 
 // 关键修复：答案少于空数，不能整题放弃
+// v3.9.27 起改为复用第一个可用答案（参考 ChaoXing-AutoAnswer 的 answers[i] || answers[0]），
+// 而不是填空字符串——留空会让整题被判未完成。
 {
   const r = blanks(3, { textAnswers: ['只有一', '只有二'] });
-  check('3 空 2 答案 → 补齐到 3 且保留已有', r.length === 3 && r[0] === '只有一' && r[2] === '', JSON.stringify(r));
+  check('3 空 2 答案 → 补齐到 3 且复用首个答案', r.length === 3 && r[0] === '只有一' && r[2] === '只有一', JSON.stringify(r));
 }
 
 // 关键修复：只有一个整句答案 + 多空，至少填第一个

@@ -2161,6 +2161,45 @@ async function initFloatingWindow() {
     return { targets, complete: targets.every(isAtScrollEnd) };
   }
 
+  /**
+   * 学习通课件的「页签」结构。这是真正的翻页机制，不是按钮。
+   *
+   * 参考 Khihl-lucky/ChaoXing-AutoAnswer：
+   *   学习通把课件的每一页渲染成 .prev_ul > li，当前页带 active 类，
+   *   翻页 = 点 active 的下一个 li。判断有没有下一页只需看
+   *   activeIndex < tabs.length - 1，比找「下一页」按钮并猜它能不能点可靠得多。
+   *
+   * 返回 null 表示这不是页签式课件（走滚动逻辑）。
+   */
+  function documentTabs(reader) {
+    try {
+      const root = readerRoot(reader) || document;
+      const ownerDocument = root?.ownerDocument || document;
+      // 页签可能在顶层文档里（学习通把导航放在外层）
+      const searchDocs = [ownerDocument];
+      try {
+        if (window.top && window.top !== window && window.top.document) searchDocs.push(window.top.document);
+      } catch { /* 跨域就只用当前文档 */ }
+
+      for (const doc of searchDocs) {
+        let lis;
+        try {
+          lis = [...doc.querySelectorAll(".prev_ul > li, #prev_tab > li, #prevTabBox > li")];
+        } catch { continue; }
+        if (!lis.length) continue;
+        const activeIdx = lis.findIndex((li) => li.classList?.contains("active"));
+        if (activeIdx < 0) continue;
+        return {
+          tabs: lis,
+          activeIndex: activeIdx,
+          total: lis.length,
+          hasNext: activeIdx < lis.length - 1,
+        };
+      }
+    } catch { /* 任何异常都退回滚动 */ }
+    return null;
+  }
+
   function findDocumentNextPageButton(reader) {
     const root = readerRoot(reader);
     if (!root) return null;
@@ -2280,6 +2319,27 @@ async function initFloatingWindow() {
       // 让新页第一步就被误判成“滚不动”而提前退出
       idleSteps = 0;
       lastScrollSum = -1;
+
+      // 优先走页签翻页：学习通的课件分页是 .prev_ul > li 结构，
+      // 用 activeIndex < total-1 判断有无下一页，比找按钮猜 disabled 可靠。
+      const tabs = documentTabs(reader);
+      if (tabs) {
+        if (!tabs.hasNext) {
+          completedDocumentReaders.add(documentKey);
+          updateTask(taskId, { state: "done", detail: `课件已读到最后一页（共 ${tabs.total} 页）` });
+          publishStatus({ phase: "done", message: "教学课件已阅读完成，准备处理下一项任务" });
+          return true;
+        }
+        const nextTab = tabs.tabs[tabs.activeIndex + 1];
+        if (nextTab) {
+          pageClicks += 1;
+          updateTask(taskId, { state: "running", detail: `正在翻到第 ${tabs.activeIndex + 2}/${tabs.total} 页` });
+          nextTab.click();
+          await new Promise((resolve) => setTimeout(resolve, 800));
+          continue;
+        }
+      }
+
       const nextPage = findDocumentNextPageButton(reader);
       if (nextPage) {
         // 翻页前先判断按钮还能不能点：分页 PPT 的最后一页按钮通常仍在 DOM 里
@@ -2614,6 +2674,14 @@ async function initFloatingWindow() {
    *   3. 实际控件数（下限兜底）
    */
   function countBlanks(container, stem, controlCount) {
+    // 第一优先：学习通新版用 [data-editorindex] 标记每个空位，这个属性最权威。
+    // 参考 Khihl-lucky/ChaoXing-AutoAnswer 的做法：它直接遍历 [data-editorindex]
+    // 定位每个空，比数 .blankItemDiv 或控件数都可靠。
+    let byEditorIndex = 0;
+    try {
+      byEditorIndex = container.querySelectorAll("[data-editorindex]").length;
+    } catch { /* 结构异常就忽略这一路 */ }
+
     let byItem = 0;
     try {
       byItem = container.querySelectorAll(".blankItemDiv").length;
@@ -2627,12 +2695,11 @@ async function initFloatingWindow() {
       // 不数「（1）（2）」这种编号 —— 那是题号或选项标号，不是空。
       const emptyParens = text.match(/[（(][\s\u3000_＿]*[)）]/g);
       const underscores = text.match(/_{2,}|＿{2,}/g);
-      // 注意：underscores 可能已经被 emptyParens 之外的独立下划线覆盖，两者取并集但避免重复计
       byStem = (emptyParens ? emptyParens.length : 0) + (underscores ? underscores.length : 0);
     } catch { /* 忽略 */ }
 
     const byControl = Number(controlCount) || 0;
-    const result = Math.max(byItem, byStem, byControl, 1);
+    const result = Math.max(byEditorIndex, byItem, byStem, byControl, 1);
     // 上限保护：题干里出现大量括号（如数学公式）时不至于报出离谱的空数
     return Math.min(result, 20);
   }
@@ -2782,9 +2849,12 @@ async function initFloatingWindow() {
       perBlank = merged;
     }
 
-    // 答案比空少：补齐空字符串，让长度对齐，能填的先填上
+    // 答案比空少：参考 Khihl-lucky/ChaoXing-AutoAnswer 的做法——
+    // 它用 `answers[i] || answers[0] || agrs` 复用第一个答案，而不是留空。
+    // 留空会让整题被判「未完成」，复用至少能让平台记录这道题。
     if (perBlank.length > 0 && perBlank.length < count) {
-      while (perBlank.length < count) perBlank.push("");
+      const firstUsable = perBlank.find(Boolean) || "";
+      while (perBlank.length < count) perBlank.push(firstUsable);
     }
 
     // 只有一个空且拿到整句答案：直接用
