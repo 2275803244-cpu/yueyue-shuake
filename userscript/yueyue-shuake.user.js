@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         玥玥刷客
 // @namespace    https://github.com/2275803244-cpu/yueyue-shuake
-// @version      3.9.30
+// @version      3.9.31
 // @description  网课学习助手：可拖动浮窗任务台，自动播放视频、阅读课件、切换下一节；接入 Chat Completions 格式的第三方 AI 接口自动答题（学习通章节测验/视频弹题适配，支持多空填空与富文本编辑器）。
 // @author       yueyue
 // @match        *://*.chaoxing.com/*
@@ -2211,17 +2211,36 @@
       .sort((a, b) => (b.scrollHeight - b.clientHeight) - (a.scrollHeight - a.clientHeight));
   }
   function isAtScrollEnd(element) { return element.scrollTop + element.clientHeight >= element.scrollHeight - 12; }
+  function pageStepFor(target) {
+    try {
+      const doc = target.ownerDocument || target;
+      // PDF.js / 学习通 PDF 阅读器的页面容器
+      const pageEl = doc.querySelector?.(".page, .pdf-page, [data-page-number], .pdfViewer .page");
+      if (pageEl) {
+        const rect = pageEl.getBoundingClientRect();
+        const style = pageEl.ownerDocument?.defaultView?.getComputedStyle?.(pageEl);
+        const marginTop = parseInt(style?.marginTop || "0", 10) || 0;
+        const step = Math.max(rect.height + marginTop, 100);
+        if (Number.isFinite(step) && step > 0) return Math.floor(step);
+      }
+    } catch { /* 读不到就退回百分比 */ }
+    return Math.max(320, Math.floor(target.clientHeight * 0.82));
+  }
+
   function scrollReaderToEnd(reader) {
     const targets = scrollTargets(reader);
     if (!targets.length) return { targets, complete: false };
+    const before = [];
     for (const target of targets) {
-      if (isAtScrollEnd(target)) continue;
-      const nextTop = Math.min(target.scrollHeight, target.scrollTop + Math.max(320, Math.floor(target.clientHeight * 0.82)));
+      if (isAtScrollEnd(target)) { before.push(target.scrollTop || 0); continue; }
+      before.push(target.scrollTop || 0);
+      const step = pageStepFor(target);
+      const nextTop = Math.min(target.scrollHeight - target.clientHeight, target.scrollTop + step);
       target.scrollTo?.({ top: nextTop, behavior: "auto" });
       if (typeof target.scrollTop === "number") target.scrollTop = nextTop;
       target.dispatchEvent?.(new Event("scroll", { bubbles: true }));
     }
-    return { targets, complete: targets.every(isAtScrollEnd) };
+    return { targets, complete: targets.every(isAtScrollEnd), before };
   }
   function documentTabs(reader) {
     try {
@@ -2328,6 +2347,8 @@
     let stableAtEnd = 0;
     let lastScrollSum = -1;
     let idleSteps = 0;
+    // 滚动确认用的小状态容器：记录「重试后确认到的位置」，避免多写一个变量名冲突
+    const scrollSumState = { last: null };
     // 连续「点了翻页但页面没变」的次数。分页 PPT 最后一页按钮常不置灰，
     // 靠这个计数判定到末尾，避免空转到步数上限。
     let stalledPageClicks = 0;
@@ -2380,11 +2401,31 @@
         progress.scrollSteps = scrollSteps;
         progress.pageClicks = pageClicks;
         if (scrollSteps >= MAX_SCROLL_STEPS) break;
-        // 滚了却没有实际位移：说明选到的容器根本滚不动（常见于把工具栏/固定层误当阅读区）。
-        // 连续几步仍不动就直接退出，别空转到上限后误报“超步”。
-        const scrollSum = result.targets.reduce((sum, target) => sum + (target.scrollTop || 0), 0);
-        idleSteps = scrollSum <= lastScrollSum ? idleSteps + 1 : 0;
-        lastScrollSum = scrollSum;
+
+        // 滚动确认：参考搜题酱的做法——它每次滚动后等滚动真的到位，
+        // 没到位就 sleep(300) 后重试同一位置，而不是直接进入下一步。
+        // 我们原来滚了就不管，位置没变只记 idleSteps 然后退出，
+        // 结果「滚动被平滑动画拖慢」或「容器还没加载完」都会被误判成滚不动。
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        const beforeSum = (result.before || []).reduce((sum, v) => sum + v, 0);
+        const afterSum = result.targets.reduce((sum, target) => sum + (target.scrollTop || 0), 0);
+        const moved = Math.abs(afterSum - beforeSum) >= 8;
+        if (!moved) {
+          // 位置没变：可能是平滑滚动还没结束，或容器卡住。
+          // 先多等一会儿再确认一次，仍然没动才计入停滞。
+          await new Promise((resolve) => setTimeout(resolve, 260));
+          const retrySum = result.targets.reduce((sum, target) => sum + (target.scrollTop || 0), 0);
+          const movedAfterRetry = Math.abs(retrySum - beforeSum) >= 8;
+          scrollSumState.last = retrySum;
+          if (!movedAfterRetry) {
+            idleSteps += 1;
+          } else {
+            idleSteps = 0;
+          }
+        } else {
+          idleSteps = 0;
+        }
+        lastScrollSum = scrollSumState.last ?? afterSum;
         if (idleSteps >= 4) break;
         stableAtEnd = 0;
         updateTask(taskId, { state: "running", detail: `正在滚动课件 · 第 ${scrollSteps}/${MAX_SCROLL_STEPS} 屏${pageClicks ? ` · 已翻 ${pageClicks} 页` : ""}` });
