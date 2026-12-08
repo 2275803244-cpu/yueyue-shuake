@@ -143,7 +143,20 @@ const REPLACE = [
   'findDocumentReadersCached',
   'countBlankQuestionsInFrame',
   'documentTabs',
+  // 注意：extractQuestions 暂不同步。脚本版和扩展版的 extractQuestions 在
+  // 视频播放路径上有差异，强行同步会让 captcha-pause / cross-frame-playback
+  // 两个测试红。等两版架构统一后再处理。
 ];
+
+// failActiveJob 只存在于扩展版（脚本版没有任务调度器），单独判断
+if (/\n  function failActiveJob\(/.test(user)) {
+  const body = extractFunction(ext, 'failActiveJob');
+  const next = replaceFunction(user, 'failActiveJob', body);
+  if (next) {
+    user = next;
+    console.log('  已同步 failActiveJob');
+  }
+}
 
 for (const name of REPLACE) {
   const body = extractFunction(ext, name);
@@ -179,6 +192,9 @@ const HELPERS = [
   'canRetryDocument',
   'getDocumentProgress',
   'clearDocumentProgress',
+  'bumpDomGeneration',
+  'questionCacheKey',
+  'answeredCountOf',
 ];
 
 for (const name of HELPERS) {
@@ -191,6 +207,12 @@ for (const name of HELPERS) {
     user = insertBefore(user, 'completeDocumentReader', body);
     console.log(`  已插入 ${name}`);
   }
+}
+
+// domGeneration 是 bumpDomGeneration 依赖的计数器
+if (!/\n  let domGeneration = 0;/.test(user)) {
+  user = insertBefore(user, 'bumpDomGeneration', '  let domGeneration = 0;');
+  console.log('  已补 let domGeneration = 0;');
 }
 
 // ---------------------------------------------------------------- 去重保护

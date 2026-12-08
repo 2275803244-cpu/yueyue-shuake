@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         玥玥刷客
 // @namespace    https://github.com/2275803244-cpu/yueyue-shuake
-// @version      3.9.28
+// @version      3.9.29
 // @description  网课学习助手：可拖动浮窗任务台，自动播放视频、阅读课件、切换下一节；接入 Chat Completions 格式的第三方 AI 接口自动答题（学习通章节测验/视频弹题适配，支持多空填空与富文本编辑器）。
 // @author       yueyue
 // @match        *://*.chaoxing.com/*
@@ -2254,6 +2254,27 @@
   function clearDocumentProgress(key) {
     documentProgress.delete(key);
   }
+  let domGeneration = 0;
+  function bumpDomGeneration() {
+    domGeneration += 1;
+  }
+  function questionCacheKey(aiConfig) {
+    return `${location.href}|${aiConfig.questionSelector}|${domGeneration}`;
+  }
+  function answeredCountOf(selector) {
+    try {
+      const inputs = document.querySelectorAll(`${selector} input[type="radio"]:checked, ${selector} input[type="checkbox"]:checked`);
+      const texts = document.querySelectorAll(`${selector} textarea, ${selector} input[type="text"]`);
+      let filled = 0;
+      for (const el of texts) {
+        const value = String(el.value || "").trim();
+        if (value.length > 0) filled += 1;
+      }
+      return inputs.length + filled;
+    } catch {
+      return -1;
+    }
+  }
   async function completeDocumentReader(reader, index, sliceContext = null) {
     const taskId = `document:${shortFingerprint(`${location.href}:${index}`)}`;
     const documentKey = `${location.href}:${index}`;
@@ -2288,16 +2309,22 @@
     const sliceMode = Boolean(sliceContext?.timeSliced);
     // 跨轮次进度：时间片模式下必须接着上一轮的位置继续，否则永远滚不到底
     const progress = getDocumentProgress(documentKey);
+    // scrollSteps 记的是「当前页已滚了多少屏」，翻页后归零（见下方翻页分支）。
+    // 跨轮保留它是因为时间片会在中途让出；但不能让它跨页累积，
+    // 否则 40 屏预算会被前面几页吃掉，长课件后段永远滚不动。
     let scrollSteps = progress.scrollSteps || 0;
     let pageClicks = progress.pageClicks || 0;
     let slicedSteps = 0;
 
     while (settings.enabled && settings.autoReadDocuments) {
-      if (scrollSteps >= MAX_SCROLL_STEPS && pageClicks >= MAX_PAGE_CLICKS) break;
+      // 滚动预算按页算，翻页预算按整份课件算
+      if (scrollSteps >= MAX_SCROLL_STEPS || pageClicks >= MAX_PAGE_CLICKS) break;
       if (!reader.isConnected && reader !== document.documentElement) break;
       // 时间片到点就让出：返回 false 表示「还没读完」，但 activeJob 会被清掉，
       // 下一轮调度重新发现这个课件并接着推进。视频因此能持续播放不被饿死。
       if (sliceMode && slicedSteps >= TIME_SLICE_STEPS) {
+        // 标记「接下来这段时间是课件在占调度」，视频超时判定要豁免
+        documentSliceActiveUntil = Date.now() + 5000;
         updateTask(taskId, {
           state: "waiting",
           detail: `课件推进中（视频同时播放）· 已滚 ${scrollSteps} 屏${pageClicks ? ` · 翻 ${pageClicks} 页` : ""}，稍后继续`
@@ -2311,7 +2338,7 @@
         // 保存进度，下一轮时间片接着滚
         progress.scrollSteps = scrollSteps;
         progress.pageClicks = pageClicks;
-        if (scrollSteps > MAX_SCROLL_STEPS) break;
+        if (scrollSteps >= MAX_SCROLL_STEPS) break;
         // 滚了却没有实际位移：说明选到的容器根本滚不动（常见于把工具栏/固定层误当阅读区）。
         // 连续几步仍不动就直接退出，别空转到上限后误报“超步”。
         const scrollSum = result.targets.reduce((sum, target) => sum + (target.scrollTop || 0), 0);
@@ -2343,8 +2370,14 @@
         const nextTab = tabs.tabs[tabs.activeIndex + 1];
         if (nextTab) {
           pageClicks += 1;
-        progress.pageClicks = pageClicks; progress.scrollSteps = scrollSteps;
-          progress.pageClicks = pageClicks; progress.scrollSteps = scrollSteps;
+          // 翻页也算消耗时间片：纯分页的 PPT 不滚动，只翻页，
+          // 如果这里不计数，slicedSteps 永远是 0，时间片机制对分页 PPT 完全失效，
+          // 会一路翻到 200 页上限把调度权长期占死。
+          slicedSteps += 1;
+          // 换页了：本页的滚动预算重新计算，否则 40 屏会被前面几页吃光
+          scrollSteps = 0;
+          progress.pageClicks = pageClicks;
+          progress.scrollSteps = 0;
           updateTask(taskId, { state: "running", detail: `正在翻到第 ${tabs.activeIndex + 2}/${tabs.total} 页` });
           nextTab.click();
           await new Promise((resolve) => setTimeout(resolve, 800));
@@ -2371,7 +2404,12 @@
         // 点前记特征，点后对比是否真换页
         const beforeSignature = pageSignature(reader);
         pageClicks += 1;
-        progress.pageClicks = pageClicks; progress.scrollSteps = scrollSteps;
+        // 翻页同样消耗时间片（理由见上方页签分支）
+        slicedSteps += 1;
+        // 换页了：本页的滚动预算重新计算
+        scrollSteps = 0;
+        progress.pageClicks = pageClicks;
+        progress.scrollSteps = 0;
         updateTask(taskId, { state: "running", detail: `已读到当前页末尾，正在翻到第 ${pageClicks + 1} 页` });
         nextPage.click();
         await new Promise((resolve) => setTimeout(resolve, 800));

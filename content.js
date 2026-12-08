@@ -59,6 +59,10 @@
   let readyForNavigation = false;
   let forceNextAfterFailure = false;
   const ignoredVideos = new WeakSet();
+  // 视频失败计数：与课件同理，失败不该永久拉黑。
+  // 卡住往往是网络抖动或加载慢，前几次重试，超过上限才真放弃。
+  const videoFailures = new WeakMap();
+  const MAX_VIDEO_FAILURES = 3;
   // 课件失败记录改成「带冷却的可重试表」，而不是永久黑名单。
   //
   // 原实现：failedDocumentReaders 是 Set，一旦某个课件失败就永远不再处理。
@@ -2314,6 +2318,10 @@ async function initFloatingWindow() {
     documentProgress.delete(key);
   }
 
+  // 课件时间片正在推进的截止时间戳。视频超时判定要参考它：
+  // 课件占着调度权时视频没机会播放，这段等待不能算「视频卡死」。
+  let documentSliceActiveUntil = 0;
+
   async function completeDocumentReader(reader, index, sliceContext = null) {
     const taskId = `document:${shortFingerprint(`${location.href}:${index}`)}`;
     const documentKey = `${location.href}:${index}`;
@@ -2348,16 +2356,22 @@ async function initFloatingWindow() {
     const sliceMode = Boolean(sliceContext?.timeSliced);
     // 跨轮次进度：时间片模式下必须接着上一轮的位置继续，否则永远滚不到底
     const progress = getDocumentProgress(documentKey);
+    // scrollSteps 记的是「当前页已滚了多少屏」，翻页后归零（见下方翻页分支）。
+    // 跨轮保留它是因为时间片会在中途让出；但不能让它跨页累积，
+    // 否则 40 屏预算会被前面几页吃掉，长课件后段永远滚不动。
     let scrollSteps = progress.scrollSteps || 0;
     let pageClicks = progress.pageClicks || 0;
     let slicedSteps = 0;
 
     while (settings.enabled && settings.autoReadDocuments) {
-      if (scrollSteps >= MAX_SCROLL_STEPS && pageClicks >= MAX_PAGE_CLICKS) break;
+      // 滚动预算按页算，翻页预算按整份课件算
+      if (scrollSteps >= MAX_SCROLL_STEPS || pageClicks >= MAX_PAGE_CLICKS) break;
       if (!reader.isConnected && reader !== document.documentElement) break;
       // 时间片到点就让出：返回 false 表示「还没读完」，但 activeJob 会被清掉，
       // 下一轮调度重新发现这个课件并接着推进。视频因此能持续播放不被饿死。
       if (sliceMode && slicedSteps >= TIME_SLICE_STEPS) {
+        // 标记「接下来这段时间是课件在占调度」，视频超时判定要豁免
+        documentSliceActiveUntil = Date.now() + 5000;
         updateTask(taskId, {
           state: "waiting",
           detail: `课件推进中（视频同时播放）· 已滚 ${scrollSteps} 屏${pageClicks ? ` · 翻 ${pageClicks} 页` : ""}，稍后继续`
@@ -2371,7 +2385,7 @@ async function initFloatingWindow() {
         // 保存进度，下一轮时间片接着滚
         progress.scrollSteps = scrollSteps;
         progress.pageClicks = pageClicks;
-        if (scrollSteps > MAX_SCROLL_STEPS) break;
+        if (scrollSteps >= MAX_SCROLL_STEPS) break;
         // 滚了却没有实际位移：说明选到的容器根本滚不动（常见于把工具栏/固定层误当阅读区）。
         // 连续几步仍不动就直接退出，别空转到上限后误报“超步”。
         const scrollSum = result.targets.reduce((sum, target) => sum + (target.scrollTop || 0), 0);
@@ -2403,8 +2417,14 @@ async function initFloatingWindow() {
         const nextTab = tabs.tabs[tabs.activeIndex + 1];
         if (nextTab) {
           pageClicks += 1;
-        progress.pageClicks = pageClicks; progress.scrollSteps = scrollSteps;
-          progress.pageClicks = pageClicks; progress.scrollSteps = scrollSteps;
+          // 翻页也算消耗时间片：纯分页的 PPT 不滚动，只翻页，
+          // 如果这里不计数，slicedSteps 永远是 0，时间片机制对分页 PPT 完全失效，
+          // 会一路翻到 200 页上限把调度权长期占死。
+          slicedSteps += 1;
+          // 换页了：本页的滚动预算重新计算，否则 40 屏会被前面几页吃光
+          scrollSteps = 0;
+          progress.pageClicks = pageClicks;
+          progress.scrollSteps = 0;
           updateTask(taskId, { state: "running", detail: `正在翻到第 ${tabs.activeIndex + 2}/${tabs.total} 页` });
           nextTab.click();
           await new Promise((resolve) => setTimeout(resolve, 800));
@@ -2431,7 +2451,12 @@ async function initFloatingWindow() {
         // 点前记特征，点后对比是否真换页
         const beforeSignature = pageSignature(reader);
         pageClicks += 1;
-        progress.pageClicks = pageClicks; progress.scrollSteps = scrollSteps;
+        // 翻页同样消耗时间片（理由见上方页签分支）
+        slicedSteps += 1;
+        // 换页了：本页的滚动预算重新计算
+        scrollSteps = 0;
+        progress.pageClicks = pageClicks;
+        progress.scrollSteps = 0;
         updateTask(taskId, { state: "running", detail: `已读到当前页末尾，正在翻到第 ${pageClicks + 1} 页` });
         nextPage.click();
         await new Promise((resolve) => setTimeout(resolve, 800));
@@ -2638,13 +2663,16 @@ async function initFloatingWindow() {
 
   async function extractQuestions(aiConfig) {
     lastExtractNotes = [];
-    await cxEnsureDecoding();
 
-    // 先查缓存：key 只用 href + 选择器 + DOM 代数，不碰 DOM
+    // 先查缓存：key 只用 href + 选择器 + DOM 代数，不碰 DOM，也不触发字体解码。
+    // cxEnsureDecoding 本身有 2 秒节流，但每 220ms 调一次仍是一次函数调用 +
+    // 一次 Date.now 比较；放在缓存命中之后能省掉这部分。
     const cacheKey = questionCacheKey(aiConfig);
     if (questionCache.key === cacheKey && Date.now() - questionCache.at < QUESTION_CACHE_TTL_MS) {
       return questionCache.questions;
     }
+
+    await cxEnsureDecoding();
 
     let containers;
     try {
@@ -3612,11 +3640,34 @@ async function initFloatingWindow() {
     const job = activeJob;
     if (!job) return;
     if (job.kind === "video") {
-      ignoredVideos.add(job.element);
+      // 视频失败不再永久拉黑。原来 ignoredVideos.add 之后这个视频永远不播，
+      // 而视频卡住很多时候只是网络抖动或加载慢，跳过等于永久丢一个任务点。
+      // 改成：记失败次数，前几次允许重试，超过上限才真正忽略。
+      const prev = videoFailures.get(job.element) || 0;
+      const count = prev + 1;
+      videoFailures.set(job.element, count);
+      if (count >= MAX_VIDEO_FAILURES) {
+        ignoredVideos.add(job.element);
+        logEvent("job", `视频已连续失败 ${count} 次，放弃：${reason}`);
+      } else {
+        logEvent("job", `视频失败（第 ${count} 次），稍后重试：${reason}`);
+      }
       if (!job.element.paused && !job.element.ended) job.element.pause();
       reportPlaybackState(false, true);
       clearStallWatch(job.element);
-    } else if (job.kind === "document") {
+      // 视频没播完就不该允许翻页，否则这一节会被当成完成而漏掉视频任务点
+      if (count >= MAX_VIDEO_FAILURES) {
+        activeJob = null;
+        forceNextAfterFailure = true;
+        readyForNavigation = true;
+        updateTask(job.id, { state: "error", detail: `${reason}，已跳过该视频` });
+      } else {
+        activeJob = null;
+        updateTask(job.id, { state: "waiting", detail: `${reason}，稍后重试` });
+      }
+      return;
+    }
+    if (job.kind === "document") {
       const { count, delay } = markDocumentFailed(job.documentKey);
       if (count >= MAX_DOCUMENT_FAILURES) {
         clearDocumentProgress(job.documentKey);
@@ -3702,6 +3753,14 @@ async function initFloatingWindow() {
         job.lastProgressAt = Date.now();
         return;
       }
+      // 课件正在时间片推进时，视频被挤在一边没有播放机会，这段等待同样不能算超时，
+      // 否则「视频 + 长 PPT」的组合会把视频误判成卡死并跳过。
+      // 注意不能看 activeJob.kind（这里 activeJob 就是当前 video job），
+      // 要看「上一轮是否有课件在跑时间片」——用 documentSliceActiveUntil 标记。
+      if (Date.now() < documentSliceActiveUntil) {
+        job.lastProgressAt = Date.now();
+        return;
+      }
       if (await anotherFramePlaying()) {
         job.lastProgressAt = Date.now();
         return;
@@ -3759,7 +3818,9 @@ async function initFloatingWindow() {
       const quizIgnored = allKey && ignoredQuizFingerprints.has(allKey);
       const questions = quizIgnored ? [] : allQuestions;
       const videos = [...document.querySelectorAll("video")];
-      const readers = findDocumentReaders();
+      // 用缓存版：orchestrate 每 220ms 跑一次，findDocumentReaders 要跑多个选择器
+      // 加两次全量过滤，这里直接调未缓存版会把之前的优化抵消掉。
+      const readers = findDocumentReadersCached();
       const platformTasks = await fetchPlatformTasks();
       ignoreCompletedFrameVideo(platformTasks);
       const blockingVideoQuiz = questions.some(isBlockingVideoQuiz);

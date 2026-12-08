@@ -23,7 +23,18 @@ function makeHarness(videos, overrides = {}) {
     settings: { enabled: true, autoAnswer: false, autoReadDocuments: false, autoResume: true },
     document: { querySelectorAll: (selector) => selector === "video" ? videos : [] },
     ignoredVideos: new WeakSet(),
-    failedDocumentReaders: new Set(),
+    // v3.9.28 起课件失败改成带冷却的重试表，不再是永久黑名单
+    documentFailures: new Map(),
+    MAX_DOCUMENT_FAILURES: 4,
+    DOCUMENT_RETRY_DELAYS: [10000, 30000, 90000, 180000],
+    markDocumentFailed: () => ({ count: 1, delay: 10000 }),
+    isDocumentGivenUp: () => false,
+    canRetryDocument: () => true,
+    // 视频失败计数（v3.9.29）
+    videoFailures: new WeakMap(),
+    MAX_VIDEO_FAILURES: 3,
+    // 课件时间片占位截止时间（v3.9.29）
+    documentSliceActiveUntil: 0,
     completedDocumentReaders: new Set(),
     ignoredQuizFingerprints: new Set(),
     completedQuizJobs: new Set(),
@@ -96,19 +107,32 @@ test("执行器锁定一个视频，结束后才选择下一个", async () => {
   assert.deepEqual(playCalls, [first, second]);
 });
 
-test("视频超时后隔离故障任务并允许强制推进", async () => {
+test("视频超时后先重试，达上限才隔离", async () => {
   const stalled = makeVideo();
   stalled.paused = false;
   const next = makeVideo();
   const { sandbox, playCalls, api } = makeHarness([stalled, next]);
 
+  // v3.9.29 起视频失败不再一次拉黑：前 MAX_VIDEO_FAILURES-1 次只清 activeJob 等待重试，
+  // 达到上限才 ignoredVideos.add + 允许翻页。这是为了不因网络抖动永久丢任务点。
   sandbox.activeJob = api.discoverNextJob({ questions: [], readers: [] });
   sandbox.activeJob.lastProgressAt -= 180001;
   await api.runActiveJob({});
 
-  assert.equal(sandbox.activeJob, null);
-  assert.equal(sandbox.ignoredVideos.has(stalled), true);
-  assert.equal(stalled.paused, true);
+  assert.equal(sandbox.activeJob, null, "失败后清掉 activeJob");
+  assert.equal(sandbox.ignoredVideos.has(stalled), false, "第 1 次失败不拉黑");
+  assert.equal(stalled.paused, true, "失败后暂停该视频");
+  assert.equal(sandbox.readyForNavigation, false, "未达上限时不允许翻页，避免漏掉任务点");
+
+  // 连续失败到上限
+  for (let i = 0; i < 2; i += 1) {
+    sandbox.activeJob = api.discoverNextJob({ questions: [], readers: [] });
+    if (!sandbox.activeJob) break;
+    sandbox.activeJob.lastProgressAt -= 180001;
+    await api.runActiveJob({});
+  }
+
+  assert.equal(sandbox.ignoredVideos.has(stalled), true, "达上限后拉黑");
   assert.equal(sandbox.forceNextAfterFailure, true);
   assert.equal(sandbox.readyForNavigation, true);
   assert.equal(playCalls.length, 0, "已确认超时后不应继续空转播放");
