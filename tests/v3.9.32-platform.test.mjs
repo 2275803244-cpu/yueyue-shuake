@@ -74,11 +74,15 @@ for (const target of TARGETS) {
   check('返回 allFinished 供完成判定用', /allFinished:/.test(body));
   check('返回 source 标记来源', /source: "platform"/.test(body));
 
-  // scan 里的预取
+  // scan 里的预取已在 v3.9.33 移除：orchestrate 每 220ms 已经在拉，scan 再拉
+  // 会多打一倍 GET_CX_STATE。改为验证 orchestrate 里有预取。
+  // 脚本版没有 orchestrate（它没有任务调度器），跳过这两条。
   const scanBody = extractFunction(source, 'scan');
+  check('scan 不再重复预取', !/fetchPlatformTasks\(\)/.test(scanBody));
   if (target.label === '扩展版') {
-    check('scan 预取平台数据', /fetchPlatformTasks\(\)/.test(scanBody));
-    check('预取前判断函数存在', /typeof fetchPlatformTasks === "function"/.test(scanBody));
+    const orchBody = extractFunction(source, 'orchestrate');
+    check('orchestrate 预取平台数据', /fetchPlatformTasks\(\)/.test(orchBody));
+    check('fetchPlatformTasks 有并发保护', /platformTaskInFlight/.test(source));
   }
 }
 

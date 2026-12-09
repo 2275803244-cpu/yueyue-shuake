@@ -107,7 +107,10 @@ for (const file of ["../content.js", "../userscript/yueyue-shuake.user.js"]) {
   // goNext(force) 只在「跳过本节」时绕过本地拦路条件；force=false 时仍必须先看本 frame 有没有待播视频
   assert.match(source, /async function goNext\(force = false\) \{/);
   assert.match(source, /if \(userStopped && !force\) \{/);
-  assert.match(source, /if \(!force && pendingVideos\(\)\.length\) return;/);
+  // v3.9.33 起：本节还有待播视频时不再裸 return，而是排一次重试。
+  // 裸 return 会让 readyForNavigation 被消费掉后再也没人触发 goNext。
+  assert.match(source, /if \(!force && pendingVideos\(\)\.length\) \{/);
+  assert.match(source, /scheduleNextRetry\(1500\)/);
   assert.match(source, /async function skipCompletedTaskIfNeeded\(\) \{\s*if \(pendingVideos\(\)\.length\) return false;/);
   assert.ok(!source.includes("videos.forEach(playVideo)"));
   console.log(`PASS ${file}: 13 sequential playback and guard assertions`);

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         玥玥刷客
 // @namespace    https://github.com/2275803244-cpu/yueyue-shuake
-// @version      3.9.32
+// @version      3.9.33
 // @description  网课学习助手：可拖动浮窗任务台，自动播放视频、阅读课件、切换下一节；接入 Chat Completions 格式的第三方 AI 接口自动答题（学习通章节测验/视频弹题适配，支持多空填空与富文本编辑器）。
 // @author       yueyue
 // @match        *://*.chaoxing.com/*
@@ -2413,6 +2413,8 @@
     if (rec.count >= MAX_VIDEO_FAILURES) return false;
     return Date.now() >= rec.nextAt;
   }
+  let platformTaskInFlight = null;
+  let nextRetryAt = 0;
   async function completeDocumentReader(reader, index, sliceContext = null) {
     const taskId = `document:${shortFingerprint(`${location.href}:${index}`)}`;
     const documentKey = `${location.href}:${index}`;
@@ -2752,32 +2754,50 @@
   }
 
   // force 只由「跳过本节」按钮传入：跳过本地拦路条件，不跳过平台自己的完成确认
+  function scheduleNextRetry(delayMs) {
+    const at = Date.now() + Math.max(200, Number(delayMs) || 1500);
+    // 已有排程且不晚于本次请求：保留原排程（先到先得）
+    if (quizDeferredNextTimer && nextRetryAt && nextRetryAt <= at) return;
+    clearTimeout(quizDeferredNextTimer);
+    nextRetryAt = at;
+    quizDeferredNextTimer = setTimeout(() => {
+      quizDeferredNextTimer = undefined;
+      nextRetryAt = 0;
+      // 重试前重新置位导航意愿：goNext 内部会消费 readyForNavigation，
+      // 但如果这次是被前置条件挡回来的，下一轮 orchestrate 也需要知道「还想跳」。
+      readyForNavigation = true;
+      goNext();
+    }, Math.max(200, Number(delayMs) || 1500));
+  }
   async function goNext(force = false) {
     if (!settings.enabled || !settings.autoNext || nextInProgress) return;
     if (userStopped && !force) {
       updateTask("navigation", { label: "切换下一节", type: "navigation", state: "waiting", detail: "本节已被手动停止" });
       return;
     }
-    if (!force && pendingVideos().length) return;
+    // 本节还有待播视频：不跳转，但要排一次重试。
+    // 原来这里是裸 return —— 而 readyForNavigation 已经在 orchestrate 里被消费成 false，
+    // 视频播完后没有任何东西会再触发 goNext，整节就停在那里不动。
+    if (!force && pendingVideos().length) {
+      updateTask("navigation", { label: "切换下一节", type: "navigation", state: "waiting", detail: "本节还有视频未播放完成" });
+      scheduleNextRetry(1500);
+      return;
+    }
     if (!force && captchaPaused) {
       updateTask("navigation", { label: "切换下一节", type: "navigation", state: "waiting", detail: "平台验证码未完成，暂停跳转" });
-      clearTimeout(quizDeferredNextTimer);
-      quizDeferredNextTimer = setTimeout(() => goNext(), 1500);
+      scheduleNextRetry(1500);
       return;
     }
-    if (!force && pendingVideosAnywhere()) {
+    if (!force && await pendingVideosAnywhere()) {
       updateTask("navigation", { label: "切换下一节", type: "navigation", state: "waiting", detail: "还有其他 frame 的视频未播放完成" });
       publishStatus({ phase: "playing", message: "还有其他视频未播放完成，继续学习" });
-      clearTimeout(quizDeferredNextTimer);
-      quizDeferredNextTimer = setTimeout(() => goNext(), 1500);
+      scheduleNextRetry(1500);
       return;
     }
-    if (!IS_TOP) { postUp({ type: "yy-next" }); return; }
     if (hasVisibleIncompleteTaskMarker()) {
       updateTask("navigation", { label: "切换下一节", type: "navigation", state: "waiting", detail: "当前任务点尚未完成，等待平台确认完成" });
       publishStatus({ phase: "playing", message: "任务点尚未完成，暂不点击下一节" });
-      clearTimeout(quizDeferredNextTimer);
-      quizDeferredNextTimer = setTimeout(() => goNext(), 1500);
+      scheduleNextRetry(1500);
       return;
     }
     // 死循环防护：本节还留着空白题（作业/测验页），就不能跳下一节。
@@ -2793,17 +2813,22 @@
           detail: `本节还有 ${blank} 道题未作答，先处理题目再跳转`
         });
         publishStatus({ phase: "answering", message: `本节还有 ${blank} 道题没答，已暂停跳转` });
-        clearTimeout(quizDeferredNextTimer);
-        quizDeferredNextTimer = setTimeout(() => goNext(), 3000);
+        scheduleNextRetry(3000);
         return;
       }
     }
     if (handleIncompleteTaskDialog()) return;
-    if (hasActiveVideoQuiz()) {
+    let activeQuiz = hasVisibleVideoQuizLocal();
+    if (!activeQuiz) {
+      try {
+        const quizState = await chrome.runtime.sendMessage({ type: "HAS_ACTIVE_VIDEO_QUIZ" });
+        activeQuiz = Boolean(quizState?.active);
+      } catch {}
+    }
+    if (!force && activeQuiz) {
       updateTask("navigation", { label: "切换下一节", type: "navigation", state: "waiting", detail: "视频弹题尚未处理，暂停跳转" });
       publishStatus({ phase: "answering", message: "检测到视频弹题，答题提交后再进入下一节" });
-      clearTimeout(quizDeferredNextTimer);
-      quizDeferredNextTimer = setTimeout(() => goNext(), 1200);
+      scheduleNextRetry(1200);
       return;
     }
     nextInProgress = true;
@@ -2815,7 +2840,7 @@
     for (let attempt = 1; attempt <= retryCount; attempt += 1) {
       try {
         updateTask("navigation", { state: "running", detail: `正在定位下一节（第 ${attempt}/${retryCount} 次）` });
-        delegated = nextPageInTopContext();
+        delegated = await requestNextWithTimeout({ type: "REQUEST_NEXT", siteKey, nextSelector: settings.nextSelector });
         if (delegated?.blocked) {
           nextInProgress = false;
           completionSignature = "";
@@ -2824,8 +2849,8 @@
           publishStatus({ phase: "playing", message: "平台提示任务未完成，已取消进入下一节" });
           setTimeout(scan, 600);
           if (delegated.retryWhenComplete) {
-            clearTimeout(quizDeferredNextTimer);
-            quizDeferredNextTimer = setTimeout(() => goNext(), 1500);
+            // 用统一入口，避免与其它前置条件的重试互相清掉定时器
+            scheduleNextRetry(1500);
           }
           return;
         }
@@ -2836,14 +2861,18 @@
           setTimeout(() => { nextInProgress = false; scan(); }, 2500);
           return;
         }
-      } catch (error) { delegated = { error: error.message }; }
+      } catch (error) {
+        delegated = { error: error.message };
+      }
       if (attempt < retryCount) await new Promise((resolve) => setTimeout(resolve, retryDelayMs * attempt));
     }
+
     const button = findNextButton();
     if (!button) {
+      console.info("[玥玥刷客] 视频已结束，但没有找到可用的“下一节”按钮。");
       const diagnostics = delegated?.diagnostics ? ` · 章节 ${delegated.diagnostics.chapterCount ?? 0} · 当前索引 ${delegated.diagnostics.activeIndex ?? -1}` : "";
       updateTask("navigation", { state: "error", detail: `${delegated?.error || "没有找到入口"}${diagnostics}` });
-      publishStatus({ phase: "error", message: "没有找到“下一节”入口；诊断信息已记录" });
+      publishStatus({ phase: "error", message: "视频结束，但顶层页面和当前 iframe 都没有找到“下一节”入口；诊断信息已记录" });
       nextInProgress = false;
       return;
     }
@@ -3126,12 +3155,8 @@
   function scan() {
     const videos = [...document.querySelectorAll("video")];
     const documentCount = findDocumentReadersCached().length;
-    // 平台任务点数据预取：readChapterTasks 是同步的，需要缓存里有数据才能用。
-    // 这里异步触发，不阻塞 scan；下次 scan 就能读到。
-    // 脚本版没有 fetchPlatformTasks（它没有 background 通道），所以要先判断存在。
-    if (settings.enabled && window === window.top && typeof fetchPlatformTasks === "function") {
-      fetchPlatformTasks().catch(() => {});
-    }
+    // 注：平台任务点数据由 orchestrate 每 220ms 预取（带 TTL 和并发保护），
+    // scan 不再重复触发。之前两处都调，白白多打一倍 GET_CX_STATE。
     // 题目计数：用和 orchestrate 一样的缓存版提取，命中缓存时几乎零开销。
     // 之前 scan 完全不数题，questionCount 永远不上报，汇总后浮窗显示 0 题。
     let detectedQuestionCount = 0;

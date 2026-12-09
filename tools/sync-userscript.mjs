@@ -129,6 +129,28 @@ let user = readFileSync(userPath, 'utf8');
 // ---------------------------------------------------------------- 直接替换的已有函数
 // 注意：discoverNextJob / runActiveJob 只存在于扩展版（扩展版有任务调度器），
 // 脚本版是「顺序遍历所有课件」的架构，没有这两个函数，跳过是正常的。
+// ---------------------------------------------------------------- 直接替换的已有函数
+// 注意：discoverNextJob / runActiveJob 只存在于扩展版（扩展版有任务调度器），
+// 脚本版是「顺序遍历所有课件」的架构，没有这两个函数，跳过是正常的。
+//
+// 脚本版与扩展版的命名差异（同步时要做替换，否则会引用不存在的函数）：
+//   hasVisibleVideoQuiz  → hasVisibleVideoQuizLocal
+const NAME_MAP = {
+  hasVisibleVideoQuiz: 'hasVisibleVideoQuizLocal',
+};
+
+/** 把扩展版的函数体适配到脚本版：替换掉只在扩展版存在的函数名 */
+function adaptBody(body) {
+  let out = body;
+  for (const [extName, userName] of Object.entries(NAME_MAP)) {
+    // 只在脚本版确实没有 extName 时才替换
+    if (!new RegExp(`(?:function|const|let|var)\\s+${extName}\\b`).test(user)) {
+      out = out.replace(new RegExp(`\\b${extName}\\b`, 'g'), userName);
+    }
+  }
+  return out;
+}
+
 const REPLACE = [
   'detectTaskFinished',
   'readChapterTasks',
@@ -144,6 +166,9 @@ const REPLACE = [
   'countBlankQuestionsInFrame',
   'documentTabs',
   'setTextControl',
+  // scheduleNextRetry 必须在 goNext 之前同步：goNext 依赖它
+  'scheduleNextRetry',
+  'goNext',
   // 注意：extractQuestions 暂不同步。脚本版和扩展版的 extractQuestions 在
   // 视频播放路径上有差异，强行同步会让 captcha-pause / cross-frame-playback
   // 两个测试红。等两版架构统一后再处理。
@@ -160,13 +185,19 @@ if (/\n  function failActiveJob\(/.test(user)) {
 }
 
 for (const name of REPLACE) {
-  const body = extractFunction(ext, name);
+  const body = adaptBody(extractFunction(ext, name));
   const next = replaceFunction(user, name, body);
   if (next) {
     user = next;
     console.log(`  已同步 ${name}`);
   } else {
-    console.log(`  跳过 ${name}（目标文件没有）`);
+    // 目标文件没有这个函数：插到 goNext 前面（调度相关代码的入口）
+    try {
+      user = insertBefore(user, 'goNext', body);
+      console.log(`  已插入 ${name}`);
+    } catch {
+      console.log(`  跳过 ${name}（目标文件没有且找不到锚点）`);
+    }
   }
 }
 
@@ -179,6 +210,8 @@ const DECLS = [
   'let documentReadersCache = { at: 0, href: "", readers: [] };',
   'const DOCUMENT_READERS_TTL_MS = 1500;',
   'let platformTaskCache = { at: 0, href: "", tasks: [] };',
+  'let platformTaskInFlight = null;',
+  'let nextRetryAt = 0;',
   'const videoFailures = new WeakMap();',
   'const MAX_VIDEO_FAILURES = 3;',
   'const VIDEO_RETRY_DELAYS = [15000, 45000];',

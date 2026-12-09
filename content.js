@@ -152,6 +152,8 @@
   let lastPublishedSignature = "";
   // 平台任务点数据缓存：来自学习通 attachments，完成状态以平台为准。
   let platformTaskCache = { at: 0, href: "", tasks: [] };
+  // 同一个请求的共享 Promise，避免缓存过期瞬间并发发多条 GET_CX_STATE
+  let platformTaskInFlight = null;
   const PLATFORM_TASK_TTL_MS = 5000;
   const taskMap = new Map();
   let floatingUi;
@@ -1182,17 +1184,29 @@ async function initFloatingWindow() {
   }
 
   async function fetchPlatformTasks() {
+    // 缓存命中：TTL 内直接用，不重复发消息
     if (Date.now() - platformTaskCache.at < PLATFORM_TASK_TTL_MS && platformTaskCache.href === location.href) {
       return platformTaskCache.tasks;
     }
+    // 并发保护：orchestrate 每 220ms 一次，缓存过期瞬间可能同时进来多个调用，
+    // 不拦的话会并发发多条 GET_CX_STATE，每条都要在 MAIN world 跑一遍全 frame
+    // 脚本，是实打实的卡顿来源。这里共享同一个 in-flight Promise。
+    if (platformTaskInFlight) return platformTaskInFlight;
+    platformTaskInFlight = (async () => {
+      try {
+        const result = await chrome.runtime.sendMessage({ type: "GET_CX_STATE" });
+        if (result?.ok && Array.isArray(result.tasks)) {
+          platformTaskCache = { at: Date.now(), href: location.href, tasks: result.tasks };
+          return result.tasks;
+        }
+      } catch { /* 通道异常就返回空，不影响主流程 */ }
+      return [];
+    })();
     try {
-      const result = await chrome.runtime.sendMessage({ type: "GET_CX_STATE" });
-      if (result?.ok && Array.isArray(result.tasks)) {
-        platformTaskCache = { at: Date.now(), href: location.href, tasks: result.tasks };
-        return result.tasks;
-      }
-    } catch {}
-    return [];
+      return await platformTaskInFlight;
+    } finally {
+      platformTaskInFlight = null;
+    }
   }
 
   function currentFrameJobId() {
@@ -1453,31 +1467,66 @@ async function initFloatingWindow() {
     }
   }
 
+  /**
+   * 安排一次「稍后重试 goNext」。
+   *
+   * 为什么需要单独一个函数：goNext 有 6 处前置检查，原来每处都写
+   * `clearTimeout(timer); timer = setTimeout(() => goNext(), N)`。
+   * 问题在于 orchestrate 每 220ms 就可能重新设 readyForNavigation = true
+   * 并再次调用 goNext，于是定时器被不断清掉重设，永远走不完 ——
+   * 表现就是「任务都做完了但一直不跳下一节」。
+   *
+   * 这里的策略：
+   *   1. 已经有排程就不重复排（保留最早那次）
+   *   2. 用一个「最早可重试时间」做闸门，避免短时间内反复触发
+   *   3. 触发时清空引用，允许下一轮重新排
+   */
+  let nextRetryAt = 0;
+  function scheduleNextRetry(delayMs) {
+    const at = Date.now() + Math.max(200, Number(delayMs) || 1500);
+    // 已有排程且不晚于本次请求：保留原排程（先到先得）
+    if (quizDeferredNextTimer && nextRetryAt && nextRetryAt <= at) return;
+    clearTimeout(quizDeferredNextTimer);
+    nextRetryAt = at;
+    quizDeferredNextTimer = setTimeout(() => {
+      quizDeferredNextTimer = undefined;
+      nextRetryAt = 0;
+      // 重试前重新置位导航意愿：goNext 内部会消费 readyForNavigation，
+      // 但如果这次是被前置条件挡回来的，下一轮 orchestrate 也需要知道「还想跳」。
+      readyForNavigation = true;
+      goNext();
+    }, Math.max(200, Number(delayMs) || 1500));
+  }
+
   async function goNext(force = false) {
     if (!settings.enabled || !settings.autoNext || nextInProgress) return;
     if (userStopped && !force) {
       updateTask("navigation", { label: "切换下一节", type: "navigation", state: "waiting", detail: "本节已被手动停止" });
       return;
     }
-    if (!force && pendingVideos().length) return;
+    // 本节还有待播视频：不跳转，但要排一次重试。
+    // 原来这里是裸 return —— 而 readyForNavigation 已经在 orchestrate 里被消费成 false，
+    // 视频播完后没有任何东西会再触发 goNext，整节就停在那里不动。
+    if (!force && pendingVideos().length) {
+      updateTask("navigation", { label: "切换下一节", type: "navigation", state: "waiting", detail: "本节还有视频未播放完成" });
+      scheduleNextRetry(1500);
+      return;
+    }
     if (!force && captchaPaused) {
       updateTask("navigation", { label: "切换下一节", type: "navigation", state: "waiting", detail: "平台验证码未完成，暂停跳转" });
-      clearTimeout(quizDeferredNextTimer);
-      quizDeferredNextTimer = setTimeout(() => goNext(), 1500);
+      scheduleNextRetry(1500);
       return;
     }
     if (!force && await pendingVideosAnywhere()) {
       updateTask("navigation", { label: "切换下一节", type: "navigation", state: "waiting", detail: "还有其他 frame 的视频未播放完成" });
       publishStatus({ phase: "playing", message: "还有其他视频未播放完成，继续学习" });
-      clearTimeout(quizDeferredNextTimer);
-      quizDeferredNextTimer = setTimeout(() => goNext(), 1500);
+      scheduleNextRetry(1500);
       return;
     }
     if (hasVisibleIncompleteTaskMarker()) {
       updateTask("navigation", { label: "切换下一节", type: "navigation", state: "waiting", detail: "当前任务点尚未完成，等待平台确认完成" });
       publishStatus({ phase: "playing", message: "任务点尚未完成，暂不点击下一节" });
-      clearTimeout(quizDeferredNextTimer);
-      quizDeferredNextTimer = setTimeout(() => goNext(), 1500);
+      scheduleNextRetry(1500);
       return;
     }
     // 死循环防护：本节还留着空白题（作业/测验页），就不能跳下一节。
@@ -1493,8 +1542,7 @@ async function initFloatingWindow() {
           detail: `本节还有 ${blank} 道题未作答，先处理题目再跳转`
         });
         publishStatus({ phase: "answering", message: `本节还有 ${blank} 道题没答，已暂停跳转` });
-        clearTimeout(quizDeferredNextTimer);
-        quizDeferredNextTimer = setTimeout(() => goNext(), 3000);
+        scheduleNextRetry(3000);
         return;
       }
     }
@@ -1509,8 +1557,7 @@ async function initFloatingWindow() {
     if (!force && activeQuiz) {
       updateTask("navigation", { label: "切换下一节", type: "navigation", state: "waiting", detail: "视频弹题尚未处理，暂停跳转" });
       publishStatus({ phase: "answering", message: "检测到视频弹题，答题提交后再进入下一节" });
-      clearTimeout(quizDeferredNextTimer);
-      quizDeferredNextTimer = setTimeout(() => goNext(), 1200);
+      scheduleNextRetry(1200);
       return;
     }
     nextInProgress = true;
@@ -1531,8 +1578,8 @@ async function initFloatingWindow() {
           publishStatus({ phase: "playing", message: "平台提示任务未完成，已取消进入下一节" });
           setTimeout(scan, 600);
           if (delegated.retryWhenComplete) {
-            clearTimeout(quizDeferredNextTimer);
-            quizDeferredNextTimer = setTimeout(() => goNext(), 1500);
+            // 用统一入口，避免与其它前置条件的重试互相清掉定时器
+            scheduleNextRetry(1500);
           }
           return;
         }
@@ -3784,7 +3831,12 @@ async function initFloatingWindow() {
         // 课件又永远轮不到（用户看到的「有视频和 PPT 时不滑 PPT」）。
         // 这里改成：视频正在正常播放时，课件以「限时推进」的方式插入，
         // 每次只滚一段就让回，两边都不饿死。
-        const videoPlaying = pendingVideos().some((v) => !v.paused && !v.ended);
+        //
+        // 注意：pendingVideos() 要跑全量 querySelectorAll + 多项过滤，
+        // 每次调用都有成本。这里只算一次并复用；没有 video 元素时直接跳过。
+        const hasAnyVideo = Boolean(document.querySelector("video"));
+        const pending = hasAnyVideo ? pendingVideos() : [];
+        const videoPlaying = pending.some((v) => !v.paused && !v.ended);
         if (videoPlaying) {
           return {
             kind: "document", id: `document:${shortFingerprint(key)}`, element: readers[index],
@@ -4132,12 +4184,8 @@ async function initFloatingWindow() {
   function scan() {
     const videos = [...document.querySelectorAll("video")];
     const documentCount = findDocumentReadersCached().length;
-    // 平台任务点数据预取：readChapterTasks 是同步的，需要缓存里有数据才能用。
-    // 这里异步触发，不阻塞 scan；下次 scan 就能读到。
-    // 脚本版没有 fetchPlatformTasks（它没有 background 通道），所以要先判断存在。
-    if (settings.enabled && window === window.top && typeof fetchPlatformTasks === "function") {
-      fetchPlatformTasks().catch(() => {});
-    }
+    // 注：平台任务点数据由 orchestrate 每 220ms 预取（带 TTL 和并发保护），
+    // scan 不再重复触发。之前两处都调，白白多打一倍 GET_CX_STATE。
     // 题目计数：用和 orchestrate 一样的缓存版提取，命中缓存时几乎零开销。
     // 之前 scan 完全不数题，questionCount 永远不上报，汇总后浮窗显示 0 题。
     let detectedQuestionCount = 0;

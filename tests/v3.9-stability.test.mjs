@@ -391,7 +391,8 @@ async function testStopAndSkip(target) {
   check(`${target.label}：跳过本节有明确提示`, messages.some((item) => item.includes("正在跳到下一节")), JSON.stringify(messages.slice(-2)));
 
   // goNext(force) 的护栏：force 只绕过本地条件
-  check(`${target.label}：goNext 支持 force 且不绕过本 frame 待播视频`, /async function goNext\(force = false\)/.test(source) && /if \(userStopped && !force\)/.test(source) && /if \(!force && pendingVideos\(\)\.length\) return;/.test(source));
+  // v3.9.33 起「本节还有待播视频」不再裸 return，改为排重试（否则导航意愿被消费后无人再触发）
+  check(`${target.label}：goNext 支持 force 且不绕过本 frame 待播视频`, /async function goNext\(force = false\)/.test(source) && /if \(userStopped && !force\)/.test(source) && /if \(!force && pendingVideos\(\)\.length\) \{/.test(source) && /scheduleNextRetry\(1500\)/.test(source));
   check(`${target.label}：force 也不会跳过「任务点未完成」确认`, /if \(hasVisibleIncompleteTaskMarker\(\)\)/.test(source) && /if \(handleIncompleteTaskDialog\(\)\) return;/.test(source));
   check(`${target.label}：停止本节会连带暂停正在播的视频`, /for \(const video of document\.querySelectorAll\("video"\)\) if \(!video\.paused && !video\.ended\) video\.pause\(\);/.test(extractFunction(source, "toggleStopSection")));
 }
