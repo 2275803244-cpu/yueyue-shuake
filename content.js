@@ -716,11 +716,8 @@ async function initFloatingWindow() {
 
   async function anotherFramePlaying() {
     try {
-      const state = await Promise.race([
-        chrome.runtime.sendMessage({ type: "PLAYBACK_ACTIVE_FRAME" }),
-        new Promise((resolve) => setTimeout(() => resolve(null), 2500))
-      ]);
-      if (!state) return false;
+      const state = await sendRuntimeMessageWithTimeout({ type: "PLAYBACK_ACTIVE_FRAME" }, 2500);
+      if (!state?.ok) return false;
       if (state?.self !== undefined) myFrameId = state.self;
       // frameId 0 是顶层 frame，布尔判断会把它当成“没有人在播”，必须显式判 null
       const active = state?.active;
@@ -776,12 +773,8 @@ async function initFloatingWindow() {
   async function pendingVideosAnywhere() {
     if (pendingVideos().length) return true;
     try {
-      const state = await Promise.race([
-        chrome.runtime.sendMessage({ type: "ANY_FRAMES_PENDING" }),
-        // 超时用哨兵对象，绝不能把“未知”当成“没有待播”——Android 通道抖动时会误跳章。
-        new Promise((resolve) => setTimeout(() => resolve({ __timeout: true }), 2500))
-      ]);
-      if (!state || state.__timeout) return true;
+      const state = await sendRuntimeMessageWithTimeout({ type: "ANY_FRAMES_PENDING" }, 2500);
+      if (!state?.ok || !Number.isFinite(state.pending)) return true;
       return Boolean(state.pending);
     } catch {
       return true;
@@ -791,12 +784,16 @@ async function initFloatingWindow() {
   // 后台 service worker 被回收或消息通道异常时，sendMessage 可能长时间不返回。
   // 翻页请求必须有明确上限，否则 nextInProgress 永久为真，整节卡死。
   async function requestNextWithTimeout(message, timeoutMs = 20000) {
+    return sendRuntimeMessageWithTimeout(message, timeoutMs, `下一节请求 ${Math.round(timeoutMs / 1000)} 秒未响应`);
+  }
+
+  async function sendRuntimeMessageWithTimeout(message, timeoutMs = 5000, timeoutMessage = "消息请求超时") {
     let timer;
     try {
       return await Promise.race([
         chrome.runtime.sendMessage(message),
         new Promise((resolve) => {
-          timer = setTimeout(() => resolve({ ok: false, error: `下一节请求 ${Math.round(timeoutMs / 1000)} 秒未响应` }), timeoutMs);
+          timer = setTimeout(() => resolve({ ok: false, __timeout: true, error: timeoutMessage }), timeoutMs);
         })
       ]);
     } finally {
@@ -889,10 +886,7 @@ async function initFloatingWindow() {
   // 挂机看门狗：只盯本 frame 真正在播的视频。
   // 卡住时先诚实重试一次播放；再卡就明确报「自动恢复无效」，不伪造任何进度。
   function watchPlayback(video) {
-    if (stallWatch?.video === video) {
-      stallWatch.lastCheck = Date.now();
-      return;
-    }
+    if (stallWatch?.video === video) return;
     stallWatch = { video, lastCheck: Date.now(), lastProgressTime: video.currentTime || 0, recovered: false, warned: false };
   }
 
@@ -1098,7 +1092,7 @@ async function initFloatingWindow() {
     // 平台数据优先：mArg 的 attachments 是学习通自己的任务点事实，
     // 比扫 DOM 可靠（新版常把状态写在脚本里而不是 class 上）。
     // 缓存由 fetchPlatformTasks 在 orchestrate 里预取，这里同步读。
-    const fromPlatform = chapterTasksFromPlatform(platformTaskCache.tasks);
+    const fromPlatform = platformTaskCache.href === location.href ? chapterTasksFromPlatform(platformTaskCache.tasks) : null;
     if (fromPlatform) return fromPlatform;
 
     // 活动章节的选择器：新版学习通（mooc2=1）把目录换成 .chapter_item / h3，
@@ -1184,8 +1178,9 @@ async function initFloatingWindow() {
   }
 
   async function fetchPlatformTasks() {
+    const href = location.href;
     // 缓存命中：TTL 内直接用，不重复发消息
-    if (Date.now() - platformTaskCache.at < PLATFORM_TASK_TTL_MS && platformTaskCache.href === location.href) {
+    if (Date.now() - platformTaskCache.at < PLATFORM_TASK_TTL_MS && platformTaskCache.href === href) {
       return platformTaskCache.tasks;
     }
     // 并发保护：orchestrate 每 220ms 一次，缓存过期瞬间可能同时进来多个调用，
@@ -1194,12 +1189,17 @@ async function initFloatingWindow() {
     if (platformTaskInFlight) return platformTaskInFlight;
     platformTaskInFlight = (async () => {
       try {
-        const result = await chrome.runtime.sendMessage({ type: "GET_CX_STATE" });
+        const result = await sendRuntimeMessageWithTimeout({ type: "GET_CX_STATE" }, 5000, "读取平台任务状态超时");
+        if (location.href !== href) return [];
+        if (result?.__timeout) {
+          logEvent("platform", "读取平台任务状态超时，继续使用页面本地状态");
+        }
         if (result?.ok && Array.isArray(result.tasks)) {
-          platformTaskCache = { at: Date.now(), href: location.href, tasks: result.tasks };
+          platformTaskCache = { at: Date.now(), href, tasks: result.tasks };
           return result.tasks;
         }
       } catch { /* 通道异常就返回空，不影响主流程 */ }
+      if (location.href === href) platformTaskCache = { at: Date.now(), href, tasks: [] };
       return [];
     })();
     try {
@@ -1415,8 +1415,10 @@ async function initFloatingWindow() {
       reportPlaybackState(true, true);
       watchPlayback(video);
       return true;
-    } catch {
-      // 浏览器可能要求用户先与页面交互；执行器按无进展超时处理，不会永久空转。
+    } catch (error) {
+      const taskId = videoTaskIds.get(video);
+      const detail = error?.name === "NotAllowedError" ? "浏览器阻止自动播放，请手动点一次播放" : `播放失败，稍后重试（${error.message}）`;
+      if (taskId) updateTask(taskId, { state: "waiting", detail });
       return false;
     } finally {
       clearTimeout(playTimeout);
@@ -1491,16 +1493,15 @@ async function initFloatingWindow() {
     quizDeferredNextTimer = setTimeout(() => {
       quizDeferredNextTimer = undefined;
       nextRetryAt = 0;
-      // 重试前重新置位导航意愿：goNext 内部会消费 readyForNavigation，
-      // 但如果这次是被前置条件挡回来的，下一轮 orchestrate 也需要知道「还想跳」。
       readyForNavigation = true;
-      goNext();
+      scheduleOrchestrator();
     }, Math.max(200, Number(delayMs) || 1500));
   }
 
   async function goNext(force = false) {
     if (!settings.enabled || !settings.autoNext || nextInProgress) return;
     if (userStopped && !force) {
+      readyForNavigation = true;
       updateTask("navigation", { label: "切换下一节", type: "navigation", state: "waiting", detail: "本节已被手动停止" });
       return;
     }
@@ -1548,11 +1549,16 @@ async function initFloatingWindow() {
     }
     if (handleIncompleteTaskDialog()) return;
     let activeQuiz = hasVisibleVideoQuiz();
-    if (!activeQuiz) {
+    if (!force && !activeQuiz) {
       try {
-        const quizState = await chrome.runtime.sendMessage({ type: "HAS_ACTIVE_VIDEO_QUIZ" });
-        activeQuiz = Boolean(quizState?.active);
-      } catch {}
+        const quizState = await sendRuntimeMessageWithTimeout({ type: "HAS_ACTIVE_VIDEO_QUIZ" }, 2500);
+        if (!quizState?.ok || typeof quizState.active !== "boolean") throw new Error("跨页面弹题状态未知");
+        activeQuiz = quizState.active;
+      } catch {
+        updateTask("navigation", { label: "切换下一节", type: "navigation", state: "waiting", detail: "跨页面弹题状态暂不可用，稍后重试" });
+        scheduleNextRetry(2500);
+        return;
+      }
     }
     if (!force && activeQuiz) {
       updateTask("navigation", { label: "切换下一节", type: "navigation", state: "waiting", detail: "视频弹题尚未处理，暂停跳转" });
@@ -1560,6 +1566,10 @@ async function initFloatingWindow() {
       scheduleNextRetry(1200);
       return;
     }
+    if (nextInProgress) return;
+    clearTimeout(quizDeferredNextTimer);
+    quizDeferredNextTimer = undefined;
+    nextRetryAt = 0;
     nextInProgress = true;
     updateTask("navigation", { label: "切换下一节", type: "navigation", state: "running", detail: "等待平台保存学习进度" });
     const retryCount = Math.max(1, Math.min(6, Number(settings.nextRetryCount || 3)));
@@ -3748,30 +3758,32 @@ async function initFloatingWindow() {
 
   async function skipCompletedTaskIfNeeded() {
     if (pendingVideos().length) return false;
-    const elsewhere = await chrome.runtime.sendMessage({ type: "ANY_FRAMES_PENDING" }).catch(() => null);
+    if (!settings.enabled || !settings.autoNext || !settings.skipCompleted || nextInProgress || userStopped) return false;
+    if (Date.now() < completionSkipCooldownUntil) return false;
+    const elsewhere = await sendRuntimeMessageWithTimeout({ type: "ANY_FRAMES_PENDING" }, 2500).catch(() => null);
     // 消息失败/未知时禁止跳过：顶层 frame 本身没有 <video>，以前会把 null 当成“可以跳”。
-    if (!elsewhere || elsewhere.pending) {
+    const pendingKnown = elsewhere?.ok && Number.isFinite(elsewhere.pending);
+    if (!pendingKnown || elsewhere.pending) {
       updateTask("completion-check", {
         label: "完成状态检测",
         type: "navigation",
         state: "waiting",
-        detail: !elsewhere
+        detail: !pendingKnown
           ? "跨 frame 待播状态未知，暂不跳过"
           : `还有 ${elsewhere.pending} 个视频未播放完成，暂不跳过`
       });
       return false;
     }
-    if (!settings.enabled || !settings.autoNext || !settings.skipCompleted || nextInProgress) return false;
     try {
-      const quizState = await chrome.runtime.sendMessage({ type: "HAS_ACTIVE_VIDEO_QUIZ" });
+      const quizState = await sendRuntimeMessageWithTimeout({ type: "HAS_ACTIVE_VIDEO_QUIZ" }, 2500);
+      if (!quizState?.ok || typeof quizState.active !== "boolean") return false;
       if (quizState?.active) {
         updateTask("completion-check", { label: "完成状态检测", type: "navigation", state: "waiting", detail: `检测到 ${quizState.frameCount || 1} 个视频弹题，暂不跳过` });
         completionSignature = "";
         completionStableCount = 0;
         return true;
       }
-    } catch {}
-    if (Date.now() < completionSkipCooldownUntil) return false;
+    } catch { return false; }
     const platformTasks = await fetchPlatformTasks();
     const result = detectCompletedTask(readChapterTasks(), platformTasks);
     if (!result.complete) {
@@ -4103,7 +4115,7 @@ async function initFloatingWindow() {
       } else {
         emptyChapterHits = 0;
       }
-      if (readyForNavigation) {
+      if (readyForNavigation && settings.autoNext && !nextInProgress && !userStopped) {
         const force = forceNextAfterFailure;
         readyForNavigation = false;
         forceNextAfterFailure = false;

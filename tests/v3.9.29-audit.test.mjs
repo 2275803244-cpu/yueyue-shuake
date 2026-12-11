@@ -90,7 +90,7 @@ check('不用未缓存的 findDocumentReaders()', !/[^d]findDocumentReaders\(\)/
 
 console.log('\n状态机不变量');
 check('orchestratorRunning 在 finally 释放', /finally \{\s*orchestratorRunning = false;/.test(content));
-check('readyForNavigation 消费后立即重置', /if \(readyForNavigation\) \{[\s\S]{0,200}?readyForNavigation = false;/.test(content));
+check('导航意愿只在允许导航时消费', /if \(readyForNavigation && settings\.autoNext && !nextInProgress && !userStopped\) \{[\s\S]{0,200}?readyForNavigation = false;/.test(content));
 check('documentSliceActiveUntil 有声明', /let documentSliceActiveUntil = 0;/.test(content));
 check('视频超时判定豁免课件时间片', /Date\.now\(\) < documentSliceActiveUntil/.test(content));
 check('extractQuestions 先查缓存再解码字体', /const cacheKey = questionCacheKey\(aiConfig\);[\s\S]{0,300}?await cxEnsureDecoding\(\);/.test(content));

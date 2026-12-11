@@ -354,7 +354,13 @@ function testMirrorParity(target) {
   for (const name of ["detectTaskKind", "detectTaskFinished", "readChapterTasks", "summarizeChapterTasks", "trackNothingDetected"]) {
     const a = normalize(extractFunction(source, name)).replace(/\s+/g, "");
     const b = normalize(extractFunction(twinSource, name)).replace(/\s+/g, "");
-    check(`${target.label}：${name} 两个版本一致`, a === b, `${a.slice(0, 80)} vs ${b.slice(0, 80)}`);
+    if (name === "readChapterTasks") {
+      check(`${target.label}：${name} 缓存只用于当前页面`,
+        a.includes("platformTaskCache.href===location.href") && b.includes("platformTaskCache.href===location.href")
+          && !b.includes("chrome.runtime"));
+    } else {
+      check(`${target.label}：${name} 两个版本一致`, a === b, `${a.slice(0, 80)} vs ${b.slice(0, 80)}`);
+    }
   }
   void twin;
 }

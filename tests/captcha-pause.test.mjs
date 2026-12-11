@@ -51,8 +51,10 @@ function makeFakeBackground() {
   const received = [];
   return {
     received,
+    hanging: new Set(),
     async dispatch(message, sender) {
       this.received.push({ frameId: sender?.frameId ?? 0, message });
+      if (this.hanging.has(message?.type)) return new Promise(() => {});
       if (message?.type === "ANY_FRAMES_PENDING") return { ok: true, pending: 0, frameCount: 0 };
       if (message?.type === "PLAYBACK_ACTIVE_FRAME") return { ok: true, active: null, self: sender?.frameId ?? 0 };
       if (message?.type === "HAS_ACTIVE_VIDEO_QUIZ") return { ok: true, active: false, frameCount: 0 };
@@ -66,7 +68,7 @@ function makePageState(bodyText = "", captchaControls = []) {
   return { bodyText, captchaControls };
 }
 
-const EXPORTS = "{ guardCaptcha, detectCaptcha, playVideo, attach, pendingVideos, orchestrate, goNext }";
+const EXPORTS = "{ guardCaptcha, detectCaptcha, playVideo, attach, pendingVideos, orchestrate, goNext, get running() { return orchestratorRunning; } }";
 
 // ---------- 扩展版 ----------
 function loadContentFrame(videos, background, state) {
@@ -265,5 +267,42 @@ async function testTwin() {
 
 await testExtension();
 await testTwin();
+
+const hangingBackground = makeFakeBackground();
+hangingBackground.hanging.add("GET_CX_STATE");
+const extension = loadContentFrame([makeVideo()], hangingBackground, makePageState());
+await settle(extension);
+check("平台任务请求悬挂时进入等待", extension.api.running && extension.videos[0].plays === 0);
+await settle(extension);
+check("平台任务请求超时后恢复调度并播放", !extension.api.running && extension.videos[0].plays === 1);
+
+hangingBackground.hanging.add("HAS_ACTIVE_VIDEO_QUIZ");
+extension.videos[0].ended = true;
+extension.api.goNext();
+await settle(extension);
+check("弹题状态超时后保留一次重试", extension.timers.size === 1);
+check("弹题状态未知时不触发下一节", !hangingBackground.received.some(({ message }) => message.type === "REQUEST_NEXT"));
+hangingBackground.hanging.delete("HAS_ACTIVE_VIDEO_QUIZ");
+extension.api.goNext();
+await settle(extension);
+check("弹题状态恢复后只触发一次下一节", hangingBackground.received.filter(({ message }) => message.type === "REQUEST_NEXT").length === 1);
+
+const twin = loadTwinFrame([], makePageState());
+let nextClicks = 0;
+const nextButton = { getAttribute: () => null, getClientRects: () => [{}], click() { nextClicks += 1; } };
+twin.sandbox.document.querySelector = (selector) => selector === "#prevNextFocusNext" ? nextButton : null;
+await settle(twin);
+twin.api.goNext();
+await settle(twin);
+check("脚本版在没有扩展接口时使用顶层下一节按钮", nextClicks === 1);
+
+const stuckVideo = makeVideo();
+stuckVideo.play = () => new Promise(() => {});
+const stuckTwin = loadTwinFrame([stuckVideo], makePageState());
+await settle(stuckTwin);
+check("脚本版等待挂起的播放请求", stuckTwin.api.running);
+await settle(stuckTwin);
+check("脚本版播放请求超时后释放调度器", !stuckTwin.api.running);
+
 console.log(`\n结果：${passed} 通过，${failed} 失败`);
 if (failed) process.exitCode = 1;

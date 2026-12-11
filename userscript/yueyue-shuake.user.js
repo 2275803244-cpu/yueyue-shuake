@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         玥玥刷客
 // @namespace    https://github.com/2275803244-cpu/yueyue-shuake
-// @version      3.9.33
+// @version      3.9.34
 // @description  网课学习助手：可拖动浮窗任务台，自动播放视频、阅读课件、切换下一节；接入 Chat Completions 格式的第三方 AI 接口自动答题（学习通章节测验/视频弹题适配，支持多空填空与富文本编辑器）。
 // @author       yueyue
 // @match        *://*.chaoxing.com/*
@@ -1790,10 +1790,7 @@
   // 挂机看门狗：只盯本 frame 真正在播的视频。
   // 卡住时先诚实重试一次播放；再卡就明确报「自动恢复无效」，不伪造任何进度。
   function watchPlayback(video) {
-    if (stallWatch?.video === video) {
-      stallWatch.lastCheck = Date.now();
-      return;
-    }
+    if (stallWatch?.video === video) return;
     stallWatch = { video, lastCheck: Date.now(), lastProgressTime: video.currentTime || 0, recovered: false, warned: false };
   }
 
@@ -1934,7 +1931,7 @@
     // 平台数据优先：mArg 的 attachments 是学习通自己的任务点事实，
     // 比扫 DOM 可靠（新版常把状态写在脚本里而不是 class 上）。
     // 缓存由 fetchPlatformTasks 在 orchestrate 里预取，这里同步读。
-    const fromPlatform = chapterTasksFromPlatform(platformTaskCache.tasks);
+    const fromPlatform = platformTaskCache.href === location.href ? chapterTasksFromPlatform(platformTaskCache.tasks) : null;
     if (fromPlatform) return fromPlatform;
 
     // 活动章节的选择器：新版学习通（mooc2=1）把目录换成 .chapter_item / h3，
@@ -2147,14 +2144,26 @@
     video.muted = settings.muted;
     video.playbackRate = settings.playbackRate;
     if (!settings.autoResume || suspendVideoForQuiz || video.ended || Date.now() < intentionalPauseUntil) return;
+    let playTimeout;
     try {
-      await video.play();
+      await Promise.race([
+        video.play(),
+        new Promise((_, reject) => {
+          playTimeout = setTimeout(() => reject(new Error("播放请求超时")), 15000);
+        })
+      ]);
       const taskId = videoTaskIds.get(video);
       if (taskId) updateTask(taskId, { state: "running", detail: `${video.currentTime ? Math.floor(video.currentTime) + " 秒 · " : ""}${settings.playbackRate}× 播放` });
       publishStatus({ phase: "playing", message: "视频正在播放" });
       reportPlaybackState(true, true);
       watchPlayback(video);
-    } catch {}
+    } catch (error) {
+      const taskId = videoTaskIds.get(video);
+      const detail = error?.name === "NotAllowedError" ? "浏览器阻止自动播放，请手动点一次播放" : `播放失败，稍后重试（${error.message}）`;
+      if (taskId) updateTask(taskId, { state: "waiting", detail });
+    } finally {
+      clearTimeout(playTimeout);
+    }
   }
 
   function attach(video) {
@@ -2172,10 +2181,7 @@
       reportPlaybackState(false, true);
       if (pendingVideosAnywhere()) {
         publishStatus({ phase: "playing", message: "本 frame 视频已完成，等待其他视频播放完成" });
-        clearTimeout(quizDeferredNextTimer);
-        quizDeferredNextTimer = setTimeout(() => {
-          if (!pendingVideosAnywhere()) goNext();
-        }, 1200);
+        scheduleNextRetry(1200);
         return;
       }
       goNext();
@@ -2413,8 +2419,6 @@
     if (rec.count >= MAX_VIDEO_FAILURES) return false;
     return Date.now() >= rec.nextAt;
   }
-  let platformTaskInFlight = null;
-  let nextRetryAt = 0;
   async function completeDocumentReader(reader, index, sliceContext = null) {
     const taskId = `document:${shortFingerprint(`${location.href}:${index}`)}`;
     const documentKey = `${location.href}:${index}`;
@@ -2611,11 +2615,18 @@
   }
   async function processDocuments() {
     if (!settings.enabled || !settings.autoReadDocuments || documentInFlight) return false;
-    const readers = findDocumentReaders();
-    if (!readers.length) return false;
+    const readers = findDocumentReadersCached();
+    const index = readers.findIndex((reader, i) => {
+      const key = `${location.href}:${i}`;
+      return reader.isConnected !== false && !completedDocumentReaders.has(key) && canRetryDocument(key);
+    });
+    if (index < 0) return false;
     documentInFlight = true;
     try {
-      for (let index = 0; index < readers.length; index += 1) await completeDocumentReader(readers[index], index);
+      const key = `${location.href}:${index}`;
+      if (!await completeDocumentReader(readers[index], index) && settings.enabled && settings.autoReadDocuments && !userStopped) {
+        markDocumentFailed(key);
+      }
       return true;
     } finally { documentInFlight = false; }
   }
@@ -2626,6 +2637,8 @@
   let completionStableCount = 0;
   let completionSkipCooldownUntil = 0;
   let quizDeferredNextTimer;
+  let nextRetryAt = 0;
+  let readyForNavigation = false;
 
   function findIncompleteTaskDialog() {
     const goStudyButtons = [...document.querySelectorAll("button, a, [role=button]")].filter((element) =>
@@ -2763,15 +2776,14 @@
     quizDeferredNextTimer = setTimeout(() => {
       quizDeferredNextTimer = undefined;
       nextRetryAt = 0;
-      // 重试前重新置位导航意愿：goNext 内部会消费 readyForNavigation，
-      // 但如果这次是被前置条件挡回来的，下一轮 orchestrate 也需要知道「还想跳」。
       readyForNavigation = true;
-      goNext();
+      scheduleOrchestrator();
     }, Math.max(200, Number(delayMs) || 1500));
   }
   async function goNext(force = false) {
     if (!settings.enabled || !settings.autoNext || nextInProgress) return;
     if (userStopped && !force) {
+      readyForNavigation = true;
       updateTask("navigation", { label: "切换下一节", type: "navigation", state: "waiting", detail: "本节已被手动停止" });
       return;
     }
@@ -2800,6 +2812,12 @@
       scheduleNextRetry(1500);
       return;
     }
+    // 只有顶层页面能操作课程目录。子 frame 把导航意愿交给顶层，
+    // 否则本 frame 会在本地检查通过后直接进入不存在的扩展消息通道。
+    if (!IS_TOP) {
+      postUp({ type: "yy-next", force });
+      return;
+    }
     // 死循环防护：本节还留着空白题（作业/测验页），就不能跳下一节。
     // 否则会出现「判定完成 → 跳转 → 平台弹窗说还有任务点 → 点去完成 → 回到本节 → 再跳」
     // 的无限往复，用户看到的就是「卡住了」。空白题必须先处理（答题或手动跳过）。
@@ -2818,19 +2836,16 @@
       }
     }
     if (handleIncompleteTaskDialog()) return;
-    let activeQuiz = hasVisibleVideoQuizLocal();
-    if (!activeQuiz) {
-      try {
-        const quizState = await chrome.runtime.sendMessage({ type: "HAS_ACTIVE_VIDEO_QUIZ" });
-        activeQuiz = Boolean(quizState?.active);
-      } catch {}
-    }
+    const activeQuiz = hasActiveVideoQuiz();
     if (!force && activeQuiz) {
       updateTask("navigation", { label: "切换下一节", type: "navigation", state: "waiting", detail: "视频弹题尚未处理，暂停跳转" });
       publishStatus({ phase: "answering", message: "检测到视频弹题，答题提交后再进入下一节" });
       scheduleNextRetry(1200);
       return;
     }
+    clearTimeout(quizDeferredNextTimer);
+    quizDeferredNextTimer = undefined;
+    nextRetryAt = 0;
     nextInProgress = true;
     updateTask("navigation", { label: "切换下一节", type: "navigation", state: "running", detail: "等待平台保存学习进度" });
     const retryCount = Math.max(1, Math.min(6, Number(settings.nextRetryCount || 3)));
@@ -2840,7 +2855,7 @@
     for (let attempt = 1; attempt <= retryCount; attempt += 1) {
       try {
         updateTask("navigation", { state: "running", detail: `正在定位下一节（第 ${attempt}/${retryCount} 次）` });
-        delegated = await requestNextWithTimeout({ type: "REQUEST_NEXT", siteKey, nextSelector: settings.nextSelector });
+        delegated = nextPageInTopContext();
         if (delegated?.blocked) {
           nextInProgress = false;
           completionSignature = "";
@@ -2951,7 +2966,7 @@
   let lastTaskSummary = "";
 
   async function orchestrate() {
-    if (!settings.enabled || orchestratorRunning || quizInFlight) return;
+    if (!settings.enabled || orchestratorRunning || quizInFlight || userStopped) return;
     orchestratorRunning = true;
     try {
       if (guardCaptcha()) return;
@@ -2965,7 +2980,6 @@
       const aiConfig = buildAiConfig();
       const questions = await extractQuestions(aiConfig);
       const videos = [...document.querySelectorAll("video")];
-      const readers = findDocumentReaders();
       const blockingVideoQuiz = questions.some(isBlockingVideoQuiz);
       reportQuizHeartbeat(blockingVideoQuiz);
       reportPlaybackState(locallyPlaying());
@@ -2977,14 +2991,13 @@
         await answerQuestions(false);
         return;
       }
-      if (await skipCompletedTaskIfNeeded()) return;
       if (blockingVideoQuiz) {
         suspendVideoForQuiz = true;
         videos.forEach((video) => video.pause());
         publishStatus({ phase: "answering", message: "检测到视频弹题，请开启自动答题或手动完成" });
         return;
       }
-      if (readers.length && settings.autoReadDocuments) { await processDocuments(); return; }
+      if (await processDocuments()) return;
       if (suspendVideoForQuiz && !blockingVideoQuiz) {
         suspendVideoForQuiz = false;
         publishStatus({ phase: "playing", message: "题目已处理，正在恢复视频播放" });
@@ -2995,6 +3008,12 @@
         if (!target.paused && !target.ended) watchPlayback(target); else clearStallWatch();
       } else {
         clearStallWatch();
+        if (readyForNavigation && settings.autoNext && !nextInProgress) {
+          readyForNavigation = false;
+          await goNext();
+          return;
+        }
+        if (await skipCompletedTaskIfNeeded()) return;
       }
       const courseProgress = readCourseProgress();
       syncSectionContext(courseProgress?.chapter || "");
